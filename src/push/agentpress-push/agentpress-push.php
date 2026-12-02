@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AgentPress Push
  * Description: Receives a site pushed from a local AgentPress install, and hands this site's content back for a pull. Driven by `agentpress push` / `agentpress pull`; does nothing until a connection key is created under Tools > AgentPress Push.
- * Version: 0.1.12
+ * Version: 0.1.13
  * Author: AgentPress
  * License: GPL-2.0-or-later
  * Requires PHP: 7.4
@@ -28,7 +28,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-const AGENTPRESS_PUSH_VERSION = '0.1.12';
+const AGENTPRESS_PUSH_VERSION = '0.1.13';
 const AGENTPRESS_PUSH_FORMAT = 1;
 const AGENTPRESS_PUSH_STEP_SECONDS = 8;
 const AGENTPRESS_PUSH_UID = '_agentpress_uid';
@@ -698,6 +698,7 @@ function agentpress_push_op_info()
         'has_undo' => agentpress_push_tables(AGENTPRESS_PUSH_OLD . $wpdb->prefix) !== [],
         'design_items' => $design ? count($design['items']) : 0,
         'design_hash' => $design ? agentpress_push_design_hash($design) : null,
+        'design_summary' => $design ? agentpress_push_design_summary($design) : null,
         'is_local' => agentpress_push_is_local_host(),
         // Which live site this site's story notes were taken against, and
         // how many stories here carry no note (written here, never sent).
@@ -1981,6 +1982,45 @@ function agentpress_push_design_bundle($mint)
  */
 function agentpress_push_design_hash($bundle)
 {
+    list($parts, $front) = agentpress_push_design_normalised($bundle);
+    sort($parts);
+    return sha1(wp_json_encode([$parts, $bundle['selectors'], $bundle['variables'], $bundle['global_settings'], $front]));
+}
+
+/**
+ * The same fingerprint, one per part, so `push status` can say WHAT differs
+ * instead of "the design differs". A single hash could not tell a template
+ * changed here from one an administrator made on live by hand, which a push
+ * leaves alone on purpose (it only removes what it made): status said
+ * "differs" about that forever, and a pull refused over it (field report,
+ * 2026-12-02). `owned` is whether the item carries a permanent id, which only
+ * a push or an export gives.
+ */
+function agentpress_push_design_summary($bundle)
+{
+    list($parts, $front) = agentpress_push_design_normalised($bundle);
+    $items = [];
+    foreach (array_values($bundle['items']) as $i => $item) {
+        $items[] = [
+            'key' => $parts[$i][0],
+            'type' => (string) $item['post_type'],
+            'title' => (string) $item['post_title'],
+            'owned' => (string) ($item['uid'] ?? '') !== '',
+            'h' => sha1(wp_json_encode($parts[$i])),
+        ];
+    }
+    return [
+        'items' => $items,
+        'selectors' => sha1(wp_json_encode($bundle['selectors'])),
+        'variables' => sha1(wp_json_encode($bundle['variables'])),
+        'global_settings' => sha1(wp_json_encode($bundle['global_settings'])),
+        'front' => $front,
+    ];
+}
+
+/** Each item reduced to what two sites holding the same design have in common, in bundle order, plus the front page by type/slug. */
+function agentpress_push_design_normalised($bundle)
+{
     $ids = [];
     foreach ($bundle['items'] as $item) {
         // Type and slug, not the permanent id: a site filled by a full copy
@@ -1989,6 +2029,7 @@ function agentpress_push_design_hash($bundle)
         $ids[(int) $item['source_id']] = $item['post_type'] . '/' . $item['post_name'];
     }
     $front = $bundle['page_on_front'] && isset($ids[$bundle['page_on_front']]) ? $ids[$bundle['page_on_front']] : '';
+    $pairs = agentpress_push_url_pairs([$bundle['source_url']], 'https://site.invalid');
     $parts = [];
     foreach ($bundle['items'] as $item) {
         // Block references are rewritten on the tree string ITSELF, before it
@@ -1996,19 +2037,27 @@ function agentpress_push_design_hash($bundle)
         // and the reference pattern matches nothing - which is how the first
         // version reported "the design differs" straight after a push that
         // had just made the two sites identical (live-verified 2026-11-11).
+        // The site's address is taken out of the tree at the same point, for
+        // the same reason: Oxygen stores an image's URL slash-escaped
+        // (https:\/\/site), encoding escapes it again (https:\\\/\\\/site),
+        // and no pair matches that. Every page with an image from the media
+        // library then kept its own host in the fingerprint, and `push
+        // status` said "differs" for good while the dry run, which rewrites
+        // the raw tree, said "nothing to push" (a real site, 2026-12-02:
+        // one photo on the home page; found by recomputing both ends'
+        // fingerprints from their exports).
         $meta = $item['meta'];
         foreach ($meta as $key => $value) {
             if (is_array($value) && isset($value['tree_json_string']) && is_string($value['tree_json_string'])) {
-                $meta[$key]['tree_json_string'] = preg_replace_callback(agentpress_push_ref_regex(), function ($m) use ($ids) {
+                $meta[$key]['tree_json_string'] = strtr(preg_replace_callback(agentpress_push_ref_regex(), function ($m) use ($ids) {
                     return '"' . $m[1] . '":"' . ($ids[(int) $m[2]] ?? $m[2]) . '"';
-                }, $value['tree_json_string']);
+                }, $value['tree_json_string']), $pairs);
             }
         }
-        $meta = strtr(wp_json_encode($meta), agentpress_push_url_pairs([$bundle['source_url']], 'https://site.invalid'));
+        $meta = strtr(wp_json_encode($meta), $pairs);
         $parts[] = [$ids[(int) $item['source_id']], $item['post_type'], $item['post_title'], $item['post_name'], $item['post_content'], $meta];
     }
-    sort($parts);
-    return sha1(wp_json_encode([$parts, $bundle['selectors'], $bundle['variables'], $bundle['global_settings'], $front]));
+    return [$parts, $front];
 }
 
 /** Properties whose integer value is the post id of a block. Oxygen's own list when it is loaded. */

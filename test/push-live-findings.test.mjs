@@ -17,7 +17,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { diffManifests, remoteEndpoint, withoutUnusedThemes, LOCAL_AGENT_OPTIONS, LOCAL_AGENT_TABLES, LOCAL_SITE_SETTINGS, appliedSummary, missingForPull, PAGE_CACHE_PLUGINS, PLUGIN_FILE, PLUGIN_SLUG } from '../src/push.mjs';
+import { diffManifests, remoteEndpoint, withoutUnusedThemes, LOCAL_AGENT_OPTIONS, LOCAL_AGENT_TABLES, LOCAL_SITE_SETTINGS, appliedSummary, compareDesign, designDiffLines, missingForPull, PAGE_CACHE_PLUGINS, PLUGIN_FILE, PLUGIN_SLUG } from '../src/push.mjs';
 
 const read = (rel) => readFile(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
 const KEY = 'a'.repeat(48);
@@ -66,7 +66,7 @@ test('the plugin reports the themes in use and the design push asks for them', a
   // Only a name WordPress can find as a folder counts.
   assert.match(php, /is_dir\(get_theme_root\(\$slug\) \. '\/' \. \$slug\)/);
   const js = await read('../src/push.mjs');
-  assert.match(js, /withoutUnusedThemes\(list, localInfo\.themes_in_use\)/);
+  assert.match(js, /withoutUnusedThemes\(withoutLocalOnlyPlugins\(list\), localInfo\.themes_in_use\)/);
   // A full copy is a copy: it must not be filtered.
   assert.doesNotMatch(js.slice(js.indexOf('async function pushFull'), js.indexOf('async function pushDesign')), /withoutUnusedThemes/);
 });
@@ -174,7 +174,8 @@ test('a design push compares what the fingerprint compares: collections and extr
   assert.ok(apply.includes("!array_key_exists($key, (array) $item['meta']) && metadata_exists('post', $target, $key)"));
   // Removed only on a real run, never in a dry run.
   assert.match(apply, /metadata_exists\('post', \$target, \$key\)\) \{\s*\$changed\[\] = \$key;\s*if \(!\$dry\) \{\s*delete_post_meta/);
-  // And the fingerprint itself is untouched, so it still matches a 0.1.11 end's.
+  // The fingerprint still covers the same parts (both ends run the same plugin version, so a
+  // change to HOW it is computed is safe; a change to WHAT it covers needs a reason).
   const hash = php.slice(php.indexOf('function agentpress_push_design_hash'), php.indexOf('function agentpress_push_ref_regex'));
   assert.ok(hash.includes("return sha1(wp_json_encode([$parts, $bundle['selectors'], $bundle['variables'], $bundle['global_settings'], $front]));"));
 });
@@ -199,4 +200,54 @@ test('the page-cache list matches the plugin', async () => {
   const php = (await read(`../src/push/${PLUGIN_SLUG}/${PLUGIN_FILE}`)).replace(/\r\n/g, '\n');
   const body = php.slice(php.indexOf('function agentpress_push_page_cache_plugins'), php.indexOf('function agentpress_push_purge_page_cache'));
   assert.deepEqual([...body.matchAll(/'([a-z0-9-]+)' =>/g)].map((m) => m[1]), PAGE_CACHE_PLUGINS);
+});
+
+test('the fingerprint takes the site address out of the tree before encoding it', async () => {
+  // Oxygen stores a media URL slash-escaped (https:\/\/site). Encoded again it is
+  // https:\\\/\\\/site, which no URL pair matched, so every page with a library image kept its
+  // own host in the fingerprint: push status said "differs" for good while the dry run said
+  // "nothing to push" (a real site, 2026-12-02; both ends' exports recomputed: one photo on
+  // the home page).
+  const php = (await read(`../src/push/${PLUGIN_SLUG}/${PLUGIN_FILE}`)).replace(/\r\n/g, '\n');
+  const hash = php.slice(php.indexOf('function agentpress_push_design_hash'), php.indexOf('function agentpress_push_ref_regex'));
+  assert.ok(hash.includes("$meta[$key]['tree_json_string'] = strtr(preg_replace_callback(agentpress_push_ref_regex()"));
+  assert.ok(hash.includes("}, $value['tree_json_string']), $pairs);"));
+  // ...and still on the encoded meta, for the keys that are not a tree.
+  assert.ok(hash.includes('$meta = strtr(wp_json_encode($meta), $pairs);'));
+});
+
+test('push status names what differs, and tells a template made on live from a real difference', () => {
+  // A template made on live by hand has no permanent id, and a push leaves it alone on purpose.
+  // With one fingerprint for everything, status said "differs" about it forever and a pull refused.
+  const site = { selectors: 's', variables: 'v', global_settings: 'g', front: 'page/home' };
+  const item = (key, h, owned = true, title = key) => ({ key, type: `oxygen_${key.split('/')[0]}`, title, owned, h });
+  const here = { ...site, items: [item('template/a', '1'), item('header/h', '2'), item('block/new', '3')] };
+  const live = { ...site, items: [item('template/a', '1'), item('header/h', 'X'), item('footer/hand', '9', false, 'Hand made'), item('block/old', '8', true, 'Old')] };
+  const d = compareDesign(here, live);
+  assert.deepEqual(d.changed, [{ kind: 'header', title: 'header/h' }]);
+  assert.deepEqual(d.onlyHere, [{ kind: 'block', title: 'block/new' }]);
+  assert.deepEqual(d.onlyLive, [{ kind: 'block', title: 'Old' }]);
+  assert.deepEqual(d.madeOnLive, [{ kind: 'footer', title: 'Hand made' }]);
+  assert.deepEqual(d.site, []);
+  assert.deepEqual(designDiffLines(d), [
+    '    changed    header    header/h',
+    '    only here  block     block/new',
+    '    only live  block     Old',
+  ]);
+  // Only a hand-made template apart: nothing a push or a pull would get wrong.
+  const extras = compareDesign({ ...site, items: [item('template/a', '1')] }, { ...site, items: [item('template/a', '1'), item('footer/hand', '9', false)] });
+  assert.equal(extras.madeOnLive.length + extras.changed.length + extras.onlyHere.length + extras.onlyLive.length, 1);
+  // Two items with the same key are matched as many times as each end has it.
+  const dupes = compareDesign({ ...site, items: [item('page/x', '1'), item('page/x', '2')] }, { ...site, items: [item('page/x', '2'), item('page/x', '1')] });
+  assert.equal(dupes.changed.length + dupes.onlyHere.length + dupes.onlyLive.length, 0);
+  // Site-wide parts and the home page.
+  assert.deepEqual(compareDesign({ ...site, items: [] }, { ...site, selectors: 'S2', front: '', items: [] }).site, ['selectors', 'home page']);
+});
+
+test('the plugin reports a per-part summary built from the same normalised parts as the hash', async () => {
+  const php = (await read(`../src/push/${PLUGIN_SLUG}/${PLUGIN_FILE}`)).replace(/\r\n/g, '\n');
+  assert.ok(php.includes("'design_summary' => $design ? agentpress_push_design_summary($design) : null,"));
+  const hash = php.slice(php.indexOf('function agentpress_push_design_hash'), php.indexOf('function agentpress_push_design_summary'));
+  const summary = php.slice(php.indexOf('function agentpress_push_design_summary'), php.indexOf('function agentpress_push_design_normalised'));
+  for (const body of [hash, summary]) assert.ok(body.includes('list($parts, $front) = agentpress_push_design_normalised($bundle);'));
 });

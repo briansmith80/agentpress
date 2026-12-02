@@ -124,8 +124,9 @@ test('a push never sends the local agent plugins, and does not count them', () =
     ].join('\n'),
   );
   const plan = diffManifests(withoutLocalOnlyPlugins(source), new Map(), 'mirror');
-  assert.deepEqual(plan.send, ['plugins/oxygen/plugin.php', 'plugins/agent-connector-for-wp-addon/x.php', 'mu-plugins/agentpress-mcp-loopback-guard.php']);
-  assert.equal(plan.bytes, 17);
+  // The loopback guard stays too: on live it 403s WordPress's own Abilities API for everyone.
+  assert.deepEqual(plan.send, ['plugins/oxygen/plugin.php', 'plugins/agent-connector-for-wp-addon/x.php']);
+  assert.equal(plan.bytes, 13);
   assert.deepEqual(LOCAL_AGENT_PLUGINS, ['agent-connector-for-wp', 'universal-abilities-plugin']);
 });
 
@@ -479,4 +480,15 @@ test('a full copy never carries a password to the receiving site, and only a pus
   assert.doesNotMatch(block, /wp_hash_password/, 'not one slow hash per account in a single request');
   // It runs after the administrators were put back, or it would scramble them too.
   assert.ok(php.indexOf('$kept_ids[] = $new_id;') < start);
+});
+
+test('a design push leaves the loopback guard behind too, and the path is the scaffold\'s', async () => {
+  // On a live site the guard 403s every mcp/ and wp-abilities/ request (no visitor is loopback).
+  // A design push carried it up (a real site, 2026-12-02); operator's call: local only.
+  const { LOCAL_ONLY_FILES } = await import('../src/push.mjs');
+  const { MCP_GUARD_RELATIVE_PATH } = await import('../src/wordpress.mjs');
+  assert.ok(LOCAL_ONLY_FILES.includes(MCP_GUARD_RELATIVE_PATH.split((await import('node:path')).sep).join('/').replace(/^wp-content\//, '')));
+  const src = await readFile(new URL('../src/push.mjs', import.meta.url), 'utf8');
+  const design = src.slice(src.indexOf('async function pushDesign'));
+  assert.ok(design.includes("withoutUnusedThemes(withoutLocalOnlyPlugins(list), localInfo.themes_in_use)"));
 });

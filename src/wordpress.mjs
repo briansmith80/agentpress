@@ -9,6 +9,7 @@ import { runWp, spawnCapture, stripPhpDiagnostics } from './wp.mjs';
 import { LARAGON_ROOT } from './paths.mjs';
 import { psCapture } from './win.mjs';
 import { yellow, WARN } from './ansi.mjs';
+import { parseDbHost, runMysql } from './mysql.mjs';
 
 const WP_DOWNLOAD_URL = 'https://wordpress.org/latest.tar.gz';
 
@@ -586,6 +587,61 @@ function fail(step, result) {
 }
 
 /**
+ * The database connection dropped mid-command, as opposed to a real refusal.
+ * Field report, 2026-12-02: Laragon's MySQL restarted during `wp core
+ * install` ("Error reconnecting to the database") and the scaffold stopped;
+ * `resume`, which runs the same install again, finished it cleanly.
+ */
+export function databaseDropped(result) {
+  const text = `${result?.stderr ?? ''}\n${result?.stdout ?? ''}`;
+  return /Error reconnecting to the database|Error establishing a database connection|MySQL server has gone away|Lost connection to MySQL server|Can't connect to MySQL server/i.test(text);
+}
+
+// Wait until MySQL answers again, asking every 3 s for up to 30 s. A fixed
+// pause was not enough: in the drop test of 2026-12-02 (aptest118) the
+// outage lasted 12 s and the retry after a fixed 8 s hit it again. Asked
+// as the site's own MySQL account, through Laragon's mysql.exe: `wp db
+// query` shells out to a `mysql` on PATH, which Laragon does not provide.
+async function waitForMysql(db) {
+  for (let i = 0; i < 10; i++) {
+    await new Promise((done) => setTimeout(done, 3000));
+    if ((await runMysql('SELECT 1;', db)).code === 0) return;
+  }
+}
+
+// For a step that is safe to run twice: once more after a dropped connection.
+async function retryOnDrop(args, publicDir, onStep, db) {
+  let result = await runWp(args, { path: publicDir });
+  if (result.code !== 0 && databaseDropped(result)) {
+    onStep?.('  (the database connection dropped; waiting for MySQL and trying once more)');
+    await waitForMysql(db);
+    result = await runWp(args, { path: publicDir });
+  }
+  return result;
+}
+
+/**
+ * Clears what a dropped `wp core install` left behind, so the retry starts
+ * clean. Only the `wp_` tables (the prefix `wp config create` writes), in
+ * the database made for this site moments ago, and only when no account
+ * exists in it: that is the proof nothing of value is there. Returns null
+ * when cleared, or the reason it would not.
+ */
+export async function clearHalfInstall(db) {
+  const listed = await runMysql("SHOW TABLES LIKE 'wp\\_%';", db);
+  if (listed.code !== 0) return `could not list its tables (${(listed.stderr || '').trim()})`;
+  const tables = listed.stdout.split(/\r?\n/).map((t) => t.trim()).filter((t) => /^wp_\w+$/.test(t));
+  if (tables.includes('wp_users')) {
+    const users = await runMysql('SELECT COUNT(*) FROM `wp_users`;', db);
+    if (users.code !== 0) return `could not count its accounts (${(users.stderr || '').trim()})`;
+    if (users.stdout.trim() !== '0') return 'it already holds an account';
+  }
+  if (tables.length === 0) return null;
+  const dropped = await runMysql(`DROP TABLE ${tables.map((t) => `\`${t}\``).join(', ')};`, db);
+  return dropped.code === 0 ? null : `could not drop its tables (${(dropped.stderr || '').trim()})`;
+}
+
+/**
  * `dbName`/`dbUser` are ours-generated identifiers (safe on argv). `dbPassword`
  * necessarily goes on argv too — `wp config create` has no stdin/env
  * alternative for it, unlike the MySQL root credential (which we do protect
@@ -633,23 +689,45 @@ export async function installWordPress({
   if (result.code !== 0) fail('wp config create', result);
 
   onStep?.('installing WordPress…');
-  result = await runWp(
-    [
-      'core',
-      'install',
-      `--url=${scheme}://${hostname}`,
-      `--title=${siteTitle}`,
-      `--admin_user=${adminUser}`,
-      `--admin_password=${adminPassword}`,
-      `--admin_email=${adminEmail}`,
-      '--skip-email',
-    ],
-    { path: publicDir },
-  );
+  const installArgs = [
+    'core',
+    'install',
+    `--url=${scheme}://${hostname}`,
+    `--title=${siteTitle}`,
+    `--admin_user=${adminUser}`,
+    `--admin_password=${adminPassword}`,
+    `--admin_email=${adminEmail}`,
+    '--skip-email',
+  ];
+  const db = { user: dbUser, password: dbPassword, database: dbName, ...parseDbHost(dbHost) };
+  result = await runWp(installArgs, { path: publicDir });
+  // One retry when MySQL dropped the connection (see databaseDropped), once
+  // it answers again. Only that error: anything else is real, and retrying
+  // would hide it.
+  if (result.code !== 0 && databaseDropped(result)) {
+    onStep?.('  (the database connection dropped; waiting for MySQL and trying once more)');
+    await waitForMysql(db);
+    // A plain retry is not enough. Live, 2026-12-02 (aptest115): the drop
+    // came after the options table was written and before the admin was, so
+    // the retry said "already installed" with exit 0 and the site had no
+    // admin. So the half-made tables are cleared first (clearHalfInstall).
+    if ((await runWp(['user', 'get', adminUser, '--field=ID'], { path: publicDir })).code !== 0) {
+      const refused = await clearHalfInstall(db);
+      if (refused) {
+        throw new Error(`wp core install failed after the database connection dropped, and the half-made install was not cleared: ${refused}. Check the site's database, then run resume.`);
+      }
+    }
+    result = await runWp(installArgs, { path: publicDir });
+    if (result.code === 0 && (await runWp(['user', 'get', adminUser, '--field=ID'], { path: publicDir })).code !== 0) {
+      throw new Error(`wp core install was retried after the database connection dropped, but the admin account "${adminUser}" is still missing. Drop the site's database tables, then run resume.`);
+    }
+  }
   if (result.code !== 0) fail('wp core install', result);
 
   onStep?.('setting up permalinks…');
-  result = await runWp(['rewrite', 'structure', '/%postname%/'], { path: publicDir });
+  // aptest114 (2026-12-02): the drop landed here instead, just after the
+  // install. Both rewrite steps are safe to run twice, so a plain retry.
+  result = await retryOnDrop(['rewrite', 'structure', '/%postname%/'], publicDir, onStep, db);
   if (result.code !== 0) fail('wp rewrite structure', result);
   // `wp rewrite flush --hard` alone does NOT write .htaccess here — confirmed
   // live: it reports success but stderr warns "Regenerating a .htaccess file
@@ -659,7 +737,7 @@ export async function installWordPress({
   // NOT a container-vs-native difference (the Docker original hit the exact
   // same thing for the exact same reason) — being native doesn't change it.
   // Write the standard WordPress ruleset ourselves, same as the original.
-  result = await runWp(['rewrite', 'flush', '--hard'], { path: publicDir });
+  result = await retryOnDrop(['rewrite', 'flush', '--hard'], publicDir, onStep, db);
   if (result.code !== 0) fail('wp rewrite flush', result);
   // One definition of the guard block, shared with the backfill path — a
   // second inline copy here is how the two drift apart.

@@ -271,3 +271,15 @@ test('--yes alone does not install the WooCommerce add-on', () => {
   assert.deepEqual(optIn, ['breakdance-woocommerce-for-oxygen']);
   assert.deepEqual(defaultPremiumSelection(PREMIUM_PLUGINS), ['oxygen', 'breakdance-elements-for-oxygen', 'breakdance-forms-for-oxygen']);
 });
+
+test('a dropped database connection is told apart from a real install failure', async () => {
+  // Field report, 2026-12-02: MySQL restarted mid `wp core install`; resume finished it.
+  const { databaseDropped } = await import('../src/wordpress.mjs');
+  assert.ok(databaseDropped({ stdout: '<h1>Error reconnecting to the database</h1>', stderr: '' }));
+  assert.ok(databaseDropped({ stderr: 'Error: Error establishing a database connection.' }));
+  assert.ok(databaseDropped({ stderr: 'MySQL server has gone away' }));
+  // Real refusals are not retried.
+  assert.ok(!databaseDropped({ stderr: "Error: Access denied for user 'x'@'localhost'" }));
+  assert.ok(!databaseDropped({ stderr: 'Error: The site you have requested is not installed.' }));
+  assert.ok(!databaseDropped(undefined));
+});

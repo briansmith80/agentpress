@@ -268,7 +268,11 @@ in a site scaffolded before 1.11.0 to get that entry.
   plugins the live site updates by itself and which have an update waiting, whether each
   site is hidden from search engines, and live's upload and memory limits. A live site
   with auto-updates on moves ahead of the local one without anyone touching it; update
-  the local copy so you build against what live runs.
+  the local copy so you build against what live runs. When the designs differ it names
+  what: each template, header, footer, block or page changed, only here or only on
+  live, and the site-wide styles. A design item an administrator made on live by hand
+  is listed apart: a push leaves it alone, so it does not count as a difference and
+  does not stop a pull.
 - **What does not travel with a design or content push:** WordPress menus (Appearance →
   Menus), custom field GROUPS (the definitions a plugin like ACF stores), widgets and
   settings. They move only with `push --full` or `pull`. The custom field VALUES on a
@@ -279,7 +283,10 @@ in a site scaffolded before 1.11.0 to get that entry.
 - **The agent plugins stay local.** `agent-connector-for-wp` and
   `universal-abilities-plugin` give AI agents shell and PHP access. A push never sends
   them and never switches them on at the other end. Their sign-in tokens and settings
-  stay on the site they belong to as well, in a push and in a pull.
+  stay on the site they belong to as well, in a push and in a pull. The MCP loopback
+  guard (`mu-plugins/agentpress-mcp-loopback-guard.php`) stays local too: on a live
+  site it would refuse every MCP and Abilities API request. Versions before 1.13.0 sent
+  it with a design push; delete that copy on live by hand.
 - **A pull checks what the live site hands it.** It takes content and uploads only. Files
   that would run as code are left out and named, and your local theme and upload folder
   settings are kept. [SECURITY.md](SECURITY.md) lists what this does not cover.

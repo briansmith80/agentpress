@@ -97,10 +97,24 @@ const OWN_OPTIONS = [...LOCAL_AGENT_OPTIONS, ...LOCAL_STORY_OPTIONS, ...LOCAL_SI
 export function withoutLocalOnlyPlugins(manifest) {
   const kept = new Map();
   for (const [path, file] of manifest) {
+    if (LOCAL_ONLY_FILES.includes(path)) continue;
     if (!LOCAL_AGENT_PLUGINS.some((dir) => path.startsWith(`plugins/${dir}/`))) kept.set(path, file);
   }
   return kept;
 }
+
+/**
+ * Single files that belong to the dev site, by exact path. The MCP loopback
+ * guard answers 403 to every `mcp/` and `wp-abilities/` REST request that
+ * does not come from the machine itself. That is the point on a dev site; on
+ * a live one no request ever does, so it switched off WordPress's own
+ * Abilities API and any MCP tool for everyone, administrators included, while
+ * guarding agent plugins that never go there. A design push carried it up
+ * (a real site adopted 2026-12-02); operator's call the same day: local only.
+ * A copy already on a live site stays (files are never deleted at the
+ * receiving end) until removed there by hand.
+ */
+export const LOCAL_ONLY_FILES = ['mu-plugins/agentpress-mcp-loopback-guard.php'];
 
 /**
  * A file list with the themes this site does not run on taken out. `inUse` is
@@ -1185,9 +1199,77 @@ async function bothEnds(site) {
   return { local, remote, localInfo, remoteInfo };
 }
 
+/**
+ * What differs between two designs, part by part, from each end's
+ * `design_summary`. Items are matched by type and slug (what the fingerprint
+ * keys them on), as many times as each end has that key. `madeOnLive` is an
+ * item only live has and that carries no permanent id: an administrator made
+ * it there, and a push leaves it alone on purpose. An item only live has WITH
+ * an id was made by a push, and the next one removes it, so it is a real
+ * difference (`onlyLive`).
+ */
+export function compareDesign(here, live) {
+  const out = { changed: [], onlyHere: [], onlyLive: [], madeOnLive: [], site: [] };
+  const kind = (type) => shown(type).replace(/^(oxygen|breakdance)_/, '');
+  const group = (summary) => {
+    const map = new Map();
+    for (const item of summary.items ?? []) {
+      if (!map.has(item.key)) map.set(item.key, []);
+      map.get(item.key).push(item);
+    }
+    return map;
+  };
+  const a = group(here);
+  const b = group(live);
+  for (const key of [...new Set([...a.keys(), ...b.keys()])].sort()) {
+    const mine = [...(a.get(key) ?? [])];
+    const theirs = [...(b.get(key) ?? [])];
+    for (const item of [...mine]) {
+      const twin = theirs.findIndex((t) => t.h === item.h);
+      if (twin >= 0) {
+        theirs.splice(twin, 1);
+        mine.splice(mine.indexOf(item), 1);
+      }
+    }
+    while (mine.length && theirs.length) {
+      const item = mine.shift();
+      theirs.shift();
+      out.changed.push({ kind: kind(item.type), title: shown(item.title) });
+    }
+    for (const item of mine) out.onlyHere.push({ kind: kind(item.type), title: shown(item.title) });
+    for (const item of theirs) (item.owned ? out.onlyLive : out.madeOnLive).push({ kind: kind(item.type), title: shown(item.title) });
+  }
+  for (const part of ['selectors', 'variables', 'global_settings']) if (here[part] !== live[part]) out.site.push(part.replace(/_/g, ' '));
+  if (here.front !== live.front) out.site.push('home page');
+  return out;
+}
+
+/**
+ * 'same', 'different', 'unknown', or 'live-extras': the same apart from items
+ * made on live that a push leaves alone. That last one is not a difference a
+ * pull would lose local work over, so the pull guard lets it through.
+ */
 function designVerdict(localInfo, remoteInfo) {
   if (!localInfo.oxygen_ready || !remoteInfo.oxygen_ready) return 'unknown';
-  return localInfo.design_hash === remoteInfo.design_hash ? 'same' : 'different';
+  if (localInfo.design_hash === remoteInfo.design_hash) return 'same';
+  if (!localInfo.design_summary || !remoteInfo.design_summary) return 'different';
+  const d = compareDesign(localInfo.design_summary, remoteInfo.design_summary);
+  return d.madeOnLive.length && !d.changed.length && !d.onlyHere.length && !d.onlyLive.length && !d.site.length ? 'live-extras' : 'different';
+}
+
+/** The lines `push status` prints under its design verdict. Raw text, cut to `width`. */
+export function designDiffLines(d, width = Infinity) {
+  const fit = (text) => (text.length <= width ? text : `${text.slice(0, Math.max(0, width - 1))}…`);
+  const lines = [];
+  const block = (label, list) => {
+    for (const item of list.slice(0, 8)) lines.push(fit(`    ${label.padEnd(10)} ${item.kind.padEnd(9)} ${item.title}`));
+    if (list.length > 8) lines.push(fit(`    ${''.padEnd(10)} and ${list.length - 8} more`));
+  };
+  block('changed', d.changed);
+  block('only here', d.onlyHere);
+  block('only live', d.onlyLive);
+  for (const part of d.site) lines.push(fit(`    ${'changed'.padEnd(10)} ${'site'.padEnd(9)} ${part}`));
+  return lines;
 }
 
 async function statusCommand(site) {
@@ -1217,8 +1299,21 @@ async function statusCommand(site) {
 
   const verdict = designVerdict(localInfo, remoteInfo);
   console.log('');
+  const width = process.stdout.isTTY ? Math.max(40, (process.stdout.columns || 100) - 1) : Infinity;
+  const diff = localInfo.design_summary && remoteInfo.design_summary ? compareDesign(localInfo.design_summary, remoteInfo.design_summary) : null;
   if (verdict === 'same') console.log(`${green(OK)} The design is the same on both. Nothing to push.`);
-  else if (verdict === 'different') console.log(`${dim(INFO)} The design differs. ${say(site, 'push --dry-run')} shows what a push would change.`);
+  else if (verdict === 'live-extras') {
+    const n = diff.madeOnLive.length;
+    console.log(`${green(OK)} The design is the same on both, apart from ${n === 1 ? 'one item' : `${n} items`} made on live that a push leaves alone:`);
+    for (const item of diff.madeOnLive.slice(0, 8)) console.log(dim(`    ${item.kind.padEnd(9)} ${item.title}`.slice(0, width)));
+  } else if (verdict === 'different') {
+    console.log(`${dim(INFO)} The design differs${diff ? ':' : '.'}`);
+    if (diff) {
+      for (const line of designDiffLines(diff, width)) console.log(line);
+      if (diff.madeOnLive.length) console.log(dim(`    (and ${diff.madeOnLive.length} made on live, which a push leaves alone)`.slice(0, width)));
+    }
+    console.log(`${cyan(STEP)} ${say(site, 'push --dry-run')} shows what a push would change.`);
+  }
   // A real warning: a design push is refused until these match.
   if (localInfo.oxygen_version && remoteInfo.oxygen_version && localInfo.oxygen_version !== remoteInfo.oxygen_version) {
     console.log(`${yellow(WARN)} Oxygen is ${localInfo.oxygen_version} here and ${remoteInfo.oxygen_version} on live. A design only moves between the same version.`);
@@ -1437,8 +1532,12 @@ async function pushDesign(site, { yes, dryRun }) {
     // say) is local's and is mirrored. Uploads are live's: only files live
     // does not have yet are added, never one it already holds.
     // Of the themes, only the one this site runs on (see withoutUnusedThemes).
-    const code = await copyFilesPlan(local, remote, sessions, work, ['mu-plugins', 'themes'], 'mirror', (list) => withoutUnusedThemes(list, localInfo.themes_in_use));
-    const unusedThemes = [...new Set(code.leftOut.map((path) => path.split('/')[1]))];
+    // And never the dev site's own files (see LOCAL_ONLY_FILES).
+    const code = await copyFilesPlan(local, remote, sessions, work, ['mu-plugins', 'themes'], 'mirror', (list) => withoutUnusedThemes(withoutLocalOnlyPlugins(list), localInfo.themes_in_use));
+    // Only the theme files: the dev site's own files are left out on every push and are not news
+    // (counted together, the guard was reported as "a theme this site does not run on").
+    const themesLeft = code.leftOut.filter((path) => path.startsWith('themes/'));
+    const unusedThemes = [...new Set(themesLeft.map((path) => path.split('/')[1]))];
     // ...and not one live HAD and no longer has: that was deleted there.
     const media = holdBackDeleted(await copyFilesPlan(local, remote, sessions, work, ['uploads'], 'missing'), await readSeen(site.cwd, host));
     const screen = designPlanScreen({
@@ -1447,7 +1546,7 @@ async function pushDesign(site, { yes, dryRun }) {
       code: code.send,
       media: { count: media.send.length, bytes: media.bytes },
       held: media.held,
-      themes: { files: code.leftOut.length, names: unusedThemes },
+      themes: { files: themesLeft.length, names: unusedThemes },
       width: process.stdout.isTTY ? Math.max(40, (process.stdout.columns || 100) - 1) : Infinity,
     });
     if (!lines.length && !code.send.length && !media.send.length) {
@@ -1505,8 +1604,13 @@ async function copyFilesPlan(from, to, sessions, work, roots, mode, pick = (list
 function sayRefused(unpacked, label) {
   if (!unpacked?.refused) return;
   const names = (unpacked.refused_names ?? []).map(shown);
-  console.log(`  ${yellow(WARN)} left out ${unpacked.refused} upload file${unpacked.refused === 1 ? '' : 's'} from ${label} that could run as code (${names.slice(0, 3).join(', ')}${unpacked.refused > 3 ? ', …' : ''}).`);
-  console.log(`    ${dim('A pull brings content down, and content is not PHP. If the live site really keeps code under uploads, copy it by hand.')}`);
+  // One per line, so each can be found and judged: a real site had five, and the
+  // one it needed (a deny-only .htaccess guarding an uploads folder) was not among
+  // the three a one-line list showed (2026-12-02).
+  console.log(`  ${yellow(WARN)} left out ${unpacked.refused} upload file${unpacked.refused === 1 ? '' : 's'} from ${label} that could run as code:`);
+  for (const name of names.slice(0, 10)) console.log(`      ${name}`);
+  if (unpacked.refused > Math.min(10, names.length)) console.log(`      ${dim(`and ${unpacked.refused - Math.min(10, names.length)} more`)}`);
+  console.log(`    ${dim('A pull brings content down, and content is not PHP. If one of these is needed here (a .htaccess that only denies access, say), copy it by hand.')}`);
 }
 
 async function sendPlanned(from, to, sessions, work, plan, roots) {
