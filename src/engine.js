@@ -292,10 +292,15 @@ async function readPendingSelection(projectDir) {
  * Per-PROJECT premium plugin selection — some projects need WooCommerce,
  * most don't, so the choice belongs at scaffold time, not machine setup.
  * Resolution order: --premium=slug1,slug2 | all | none (scripted runs) →
- * interactive picker (available zips default Yes) → non-interactive default
- * of "all available". Choosing an extension pulls Oxygen in with it — the
+ * interactive picker (available zips default Yes, opt-in ones No) →
+ * non-interactive default of "all available except the opt-in ones". Choosing an extension pulls Oxygen in with it — the
  * extensions are inert without the builder.
  */
+/** What an unattended scaffold installs: every available premium plugin that is not opt-in. */
+export function defaultPremiumSelection(available) {
+  return available.filter((p) => !p.optIn).map((p) => p.slug);
+}
+
 async function choosePremiumPlugins({ flagValue, yes, prompts = null }) {
   const availability = await premiumPluginAvailability();
   const available = availability.filter((p) => p.available);
@@ -324,13 +329,18 @@ async function choosePremiumPlugins({ flagValue, yes, prompts = null }) {
   // (a misspelled flag name, an omitted flag, a piped stdin) lands here, so
   // this one line is where the surprise stops being silent.
   if (yes || !process.stdin.isTTY) {
-    if (available.length) {
+    const chosen = defaultPremiumSelection(available);
+    const left = available.filter((p) => !chosen.includes(p.slug));
+    if (chosen.length) {
       console.log(
-        `  ${dim('·')} no --premium given, so installing all ${available.length} premium plugin${available.length === 1 ? '' : 's'} available on this machine` +
-          ` (${available.map((p) => p.slug).join(', ')}). Use --premium=none to skip them.`,
+        `  ${dim('·')} no --premium given, so installing ${chosen.length} premium plugin${chosen.length === 1 ? '' : 's'} available on this machine` +
+          ` (${chosen.join(', ')}). Use --premium=none to skip them.`,
       );
     }
-    return available.map((p) => p.slug);
+    if (left.length) {
+      console.log(`  ${dim('·')} not installing ${left.map((p) => p.slug).join(', ')} unless asked: add it with --premium=all or by name.`);
+    }
+    return chosen;
   }
 
   if (!available.length) {
@@ -353,8 +363,10 @@ async function choosePremiumPlugins({ flagValue, yes, prompts = null }) {
         console.log(`  ${dim(INFO)} ${plugin.label} — no zip on this machine (run setup to add it), skipping`);
         continue;
       }
-      const answer = (await rl.question(`? Install ${plugin.label}? [Y/n]: `)).trim();
-      if (answer === '' || /^y(es)?$/i.test(answer)) selection.push(plugin.slug);
+      // Capital letter = what Enter does: yes for the builder and its parts,
+      // no for the shop add-on, which brings WooCommerce with it.
+      const answer = (await rl.question(`? Install ${plugin.label}? ${plugin.optIn ? '[y/N]' : '[Y/n]'}: `)).trim();
+      if ((answer === '' && !plugin.optIn) || /^y(es)?$/i.test(answer)) selection.push(plugin.slug);
     }
   } finally {
     if (!prompts) rl.close();

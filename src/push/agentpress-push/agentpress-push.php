@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AgentPress Push
  * Description: Receives a site pushed from a local AgentPress install, and hands this site's content back for a pull. Driven by `agentpress push` / `agentpress pull`; does nothing until a connection key is created under Tools > AgentPress Push.
- * Version: 0.1.11
+ * Version: 0.1.12
  * Author: AgentPress
  * License: GPL-2.0-or-later
  * Requires PHP: 7.4
@@ -28,7 +28,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-const AGENTPRESS_PUSH_VERSION = '0.1.11';
+const AGENTPRESS_PUSH_VERSION = '0.1.12';
 const AGENTPRESS_PUSH_FORMAT = 1;
 const AGENTPRESS_PUSH_STEP_SECONDS = 8;
 const AGENTPRESS_PUSH_UID = '_agentpress_uid';
@@ -2212,6 +2212,21 @@ function agentpress_push_op_design_apply($args)
                 }
             }
         }
+        // Design data this post has that the source's copy does not: the
+        // design is the source's, so it goes. Left in place it was invisible
+        // to the dry run and counted by the fingerprint, so `push status`
+        // said "differs" after every push (field report, 2026-12-02). The
+        // backup taken above holds it, so an undo puts it back.
+        if ($target) {
+            foreach ($keys as $key) {
+                if (!array_key_exists($key, (array) $item['meta']) && metadata_exists('post', $target, $key)) {
+                    $changed[] = $key;
+                    if (!$dry) {
+                        delete_post_meta($target, $key);
+                    }
+                }
+            }
+        }
         if ($target) {
             $post = get_post($target);
             $fields = [];
@@ -2242,8 +2257,15 @@ function agentpress_push_op_design_apply($args)
     //    elements bind to a selector by id, so a selector that arrived under a
     //    new id would leave every element using it with no class at all.
     $site = [
-        'selectors' => \Breakdance\BreakdanceOxygen\Selectors\getOxySelectors() === $bundle['selectors']['selectors'] ? 'same' : 'update',
-        'variables' => \Breakdance\Variables\getVariables() === $bundle['variables']['variables'] ? 'same' : 'update',
+        // Collections too: the design fingerprint has always counted them, and
+        // a push that compared only the lists left a collection live had and
+        // local did not standing forever, with `push status` saying "differs"
+        // and the dry run "nothing to push" (field report, 2026-12-02;
+        // reproduced between two local sites).
+        'selectors' => \Breakdance\BreakdanceOxygen\Selectors\getOxySelectors() === $bundle['selectors']['selectors']
+            && \Breakdance\BreakdanceOxygen\Selectors\getOxySelectorsCollections() === ($bundle['selectors']['collections'] ?? null) ? 'same' : 'update',
+        'variables' => \Breakdance\Variables\getVariables() === $bundle['variables']['variables']
+            && \Breakdance\Variables\getVariablesCollections() === ($bundle['variables']['collections'] ?? null) ? 'same' : 'update',
         'global_settings' => \Breakdance\Data\get_global_settings_array() === $bundle['global_settings'] ? 'same' : 'update',
     ];
     $front = !empty($bundle['page_on_front']) && isset($map[(int) $bundle['page_on_front']]) ? $map[(int) $bundle['page_on_front']] : 0;

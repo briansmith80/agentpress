@@ -120,7 +120,7 @@ alias works for every command: `agentpress doctor`, `agentpress destroy`, and so
 # flags
 … my-site --plugins=akismet,seo-by-rank-math   # extra wordpress.org plugins
 … my-site --premium=all|none|oxygen,…          # which premium plugins this site gets
-… my-site --yes        # non-interactive (skips the confirmation prompt; implies --premium=all)
+… my-site --yes        # non-interactive (skips the confirmation prompt; every premium plugin but the WooCommerce one)
 … push --dry-run       # (push and pull) show what would change, send nothing
 ```
 
@@ -205,8 +205,9 @@ in a site scaffolded before 1.11.0 to get that entry.
   arrives on the live site as an administrator nobody can sign in as. Delete it there if
   you do not want it.
 - **Each end keeps what is its own** through a full copy or a pull: its address, its
-  administrators' logins, its search-engine visibility setting, its admin email and its
-  Oxygen license. Sign-in sessions and application passwords never travel.
+  administrators' logins, its search-engine visibility setting, its admin email, its
+  Oxygen license, Oxygen's agent and MCP switches, and which plugins and themes update by
+  themselves. Sign-in sessions and application passwords never travel.
 - **The page cache is cleared for you** when a push finishes, for the caches the tool
   knows: a LiteSpeed server's own cache, and the LiteSpeed Cache, WP Rocket and W3 Total
   Cache plugins. A cache plugin the live site already runs stays on with its own settings
@@ -301,14 +302,43 @@ in a site scaffolded before 1.11.0 to get that entry.
   run against a live site whose prefix differs from the local one and has capital letters.
   Some hosting panels rename the prefix as a "security measure". If the undo of a full
   copy seems to vanish after that, the kept tables still carry the old prefix.
+- The site's main `.htaccess` (in the web root) never travels, and a pull leaves out any
+  `.htaccess` under uploads. Server rules you need on live (security headers, redirects)
+  belong in the live site's own `.htaccess`, or in a small mu-plugin that sends headers
+  on the `send_headers` hook, which a design push does carry.
+
+### Bringing in a site you already have
+
+There is no `adopt` command. A site built before AgentPress, with WordPress at the
+folder root and already live, comes in like this (done once on a real site, December
+2026):
+
+1. Scaffold a new site for it: `npx create-agentpress@latest <name>`. Pick only the
+   premium plugins the site uses.
+2. Copy into the new site's `public/wp-content/` the plugins the live site runs that
+   AgentPress did not install, and the site's own `mu-plugins`. A pull brings the
+   database and uploads, never plugin code. `pull --dry-run` names any plugin that is
+   switched on at live and missing here.
+3. Install the push plugin on live and connect (see **Set up, once per site** above).
+4. `pull --dry-run`, then `pull`. The local site is now a copy of live. A pull leaves out
+   upload files that could run as code and names them; copy one over by hand only if
+   you know what it is (a deny-only `.htaccess` protecting an uploads folder, say).
+5. `push status`: bring the two sites to the same plugin versions, Oxygen above all (a
+   design push refuses until they match).
+6. If the old site had a git repository, move its `.git` folder in and commit the new
+   layout. Keep your own notes and ignore rules out of the root `README.md` and
+   `.gitignore`, which `update` rewrites.
+7. `push --dry-run`, read it, then `push`. **Never `push --full` on a site that is
+   already live**: it replaces the editor's content with yours.
 
 ## Premium plugins (Oxygen / Breakdance) — bring your own
 
 Selection is **per project**: every scaffold shows the plugins that are available on your
 machine and asks which ones THIS site should get (a shop needs WooCommerce, a brochure site
 doesn't). Scripted runs control it with `--premium=all`, `--premium=none`, or
-`--premium=oxygen,breakdance-forms-for-oxygen` (`--yes` alone installs all available;
-picking an extension automatically includes Oxygen). The supported set:
+`--premium=oxygen,breakdance-forms-for-oxygen` (`--yes` alone installs all available
+except Breakdance WooCommerce, which brings WooCommerce with it and is only installed when
+asked for; picking an extension automatically includes Oxygen). The supported set:
 
 | Plugin slug                           | Accepted zip filenames                                                              |
 | ------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -317,9 +347,12 @@ picking an extension automatically includes Oxygen). The supported set:
 | `breakdance-forms-for-oxygen`       | `breakdance-forms-for-oxygen[-*].zip`                                             |
 | `breakdance-woocommerce-for-oxygen` | `breakdance-woocommerce-for-oxygen[-*].zip` (auto-installs WooCommerce alongside) |
 
-After the license activates, the scaffold runs `wp plugin update --all`, so every plugin —
-including the Oxygen family, via the vendor's licensed update channel — comes out at its
-latest version.
+After the license activates, the scaffold runs `wp plugin update --all`, so Oxygen itself
+comes out at its latest version through the vendor's licensed update channel. The
+Breakdance add-ons (Elements, Forms, WooCommerce) are separate products to the vendor:
+with only an Oxygen license their updates fail with "Download failed. Unauthorized", on
+the local site and on live. They come out at whatever version your zip is, so keep the
+newest zips in your cache or repo; that is how they stay current.
 
 These are commercial plugins with no public download URL, so you supply your own licensed
 zips. Two ways, use either or both:

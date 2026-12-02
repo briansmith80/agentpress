@@ -222,7 +222,7 @@ test('a pull says which stories it would delete before it asks, and both copies 
   // The note of WHICH live site stays with its own site through a database copy.
   assert.deepEqual(LOCAL_STORY_OPTIONS, ['agentpress_push_stories_synced']);
   assert.ok(php.includes("const AGENTPRESS_PUSH_STORIES_SYNCED = 'agentpress_push_stories_synced';"));
-  assert.ok(js.includes('const OWN_OPTIONS = [...LOCAL_AGENT_OPTIONS, ...LOCAL_STORY_OPTIONS];'));
+  assert.ok(js.includes('const OWN_OPTIONS = [...LOCAL_AGENT_OPTIONS, ...LOCAL_STORY_OPTIONS, ...LOCAL_SITE_SETTINGS];'));
 });
 
 test('the receiver only writes to a story it made and nobody has touched', () => {

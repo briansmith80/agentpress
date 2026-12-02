@@ -9,10 +9,10 @@ import assert from 'node:assert/strict';
 
 import { validateSiteName } from '../src/names.mjs';
 import { parseDbHost, sanitizeDbIdentifier, escapeSqlString } from '../src/mysql.mjs';
-import { parseArgs, parseEnvFile } from '../src/engine.js';
+import { defaultPremiumSelection, parseArgs, parseEnvFile } from '../src/engine.js';
 import { hostsContentEntryAddresses, isLoopbackAddress } from '../src/laragon.mjs';
 import { sanCoversHostname } from '../src/wildcard.mjs';
-import { classifyHtmlToPage, zipMatchesSlug } from '../src/plugins.mjs';
+import { classifyHtmlToPage, zipMatchesSlug, PREMIUM_PLUGINS } from '../src/plugins.mjs';
 import { applyAgentSections } from '../src/templates.mjs';
 import { compareVersionsDesc } from '../src/wp.mjs';
 import { formatEnvironmentsTable } from '../src/registry.mjs';
@@ -263,4 +263,11 @@ test('classifyHtmlToPage distinguishes patched, still-broken, and vendor-changed
   assert.equal(classifyHtmlToPage(`$wrapped = '<div id="__bdmcp_root__">' . $html . '</div>';`), 'unrecognised', 'a vendor rewrite is neither');
   assert.equal(classifyHtmlToPage(''), 'unrecognised');
   assert.equal(classifyHtmlToPage(patched + broken), 'patched', 'patched wins when the backup text also appears (comments quoting the old line)');
+});
+
+test('--yes alone does not install the WooCommerce add-on', () => {
+  // A brochure site scaffolded with --yes got WooCommerce and its shop pages (field report, 2026-12-02).
+  const optIn = PREMIUM_PLUGINS.filter((p) => p.optIn).map((p) => p.slug);
+  assert.deepEqual(optIn, ['breakdance-woocommerce-for-oxygen']);
+  assert.deepEqual(defaultPremiumSelection(PREMIUM_PLUGINS), ['oxygen', 'breakdance-elements-for-oxygen', 'breakdance-forms-for-oxygen']);
 });

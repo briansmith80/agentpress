@@ -67,7 +67,25 @@ export const LOCAL_AGENT_OPTIONS = ['agent_connector_for_wp_'];
  * the agent connector's settings do.
  */
 export const LOCAL_STORY_OPTIONS = ['agentpress_push_stories_synced'];
-const OWN_OPTIONS = [...LOCAL_AGENT_OPTIONS, ...LOCAL_STORY_OPTIONS];
+
+/**
+ * Settings that describe how THIS site runs, not what it shows, kept per side
+ * with "this site had none" winning too. Found adopting a real site
+ * (2026-12-02): after a pull the dev site had Oxygen's agent access off,
+ * because live stored `oxygen_agents_and_mcp_enable_mcp_access = no`, so the
+ * agent saw none of Oxygen's tools on the one site it exists for. The plugin
+ * already put that setting back, but only from a row: a fresh scaffold has
+ * none (Oxygen's default is on), so live's `no` stood. Same hole for live's
+ * plugin auto-updates: a plugin updated itself on the dev site mid MCP call
+ * (503 while in maintenance), and a local Oxygen that moves ahead of live's
+ * blocks every design push. Reproduced between two local sites before the
+ * fix, both settings arrived; after it, neither did.
+ *
+ * Not the licence or API keys: a first full push carries the dev site's
+ * Oxygen licence to an empty live site, and with "none wins" it would not.
+ */
+export const LOCAL_SITE_SETTINGS = ['oxygen_agents_and_mcp_', 'auto_update_plugins', 'auto_update_themes'];
+const OWN_OPTIONS = [...LOCAL_AGENT_OPTIONS, ...LOCAL_STORY_OPTIONS, ...LOCAL_SITE_SETTINGS];
 
 /**
  * A file list with the local-only agent plugins taken out. Applied to the
@@ -423,6 +441,28 @@ export function designChanges(result) {
   return rows;
 }
 
+/**
+ * The receipt after a design push, counted from the changes themselves. It
+ * counted from `counts`, where an item matched to live's copy by name is an
+ * `adopt` whether or not anything in it was written, so the first push after
+ * a pull said "17 changed" over a design the preview had just called the
+ * same (field report, 2026-12-02). A match that wrote nothing is untouched,
+ * the same rule `designChanges` uses for the preview.
+ */
+export function appliedSummary(applied) {
+  const n = { new: 0, changed: 0, removed: 0, untouched: 0 };
+  for (const change of applied.changes ?? []) {
+    if (change.action === 'create' || change.action === 'restore') n.new++;
+    else if (change.action === 'bin') n.removed++;
+    else if (change.action === 'same' || (change.action === 'adopt' && !(change.changed ?? []).length)) n.untouched++;
+    else n.changed++;
+  }
+  // Site-wide parts are not items, so they get their own words: a push that
+  // only sent the selectors read "0 changed" (seen 2026-12-02).
+  const site = Object.entries(applied.site ?? {}).filter(([, v]) => v === 'update').map(([k]) => shown(k).replace(/_/g, ' '));
+  return `${n.new} new, ${n.changed} changed, ${n.removed} removed, ${n.untouched} untouched${site.length ? `; updated ${site.join(', ')}` : ''}`;
+}
+
 /** The design plan, as lines a person can read before saying yes. */
 export function describeDesignPlan(result) {
   return designChanges(result).map(([verb, kind, title]) => `${verb.padEnd(7)} ${kind.padEnd(9)} ${title}`);
@@ -604,6 +644,29 @@ export function comparePlugins(localList, liveList) {
     auto: live.filter((pl) => pl.auto).map((pl) => pl.name),
     waiting: live.filter((pl) => pl.update).map((pl) => `${pl.name} ${pl.version} ${STEP} ${pl.update}`),
   };
+}
+
+/**
+ * Page-cache plugins: they serve the live server's cache, and a dev site has
+ * no use for them. The same list as `agentpress_push_page_cache_plugins` in
+ * the plugin (pinned by a test).
+ */
+export const PAGE_CACHE_PLUGINS = ['litespeed-cache', 'wp-rocket', 'w3-total-cache', 'wp-super-cache', 'wp-fastest-cache'];
+
+/**
+ * Plugins switched on at the live site that this site does not have at all.
+ * A pull brings the database and uploads, never plugin code (it refuses code
+ * on purpose), so the copied database switches on a plugin that is not here.
+ * Adopting a real site (2026-12-02): live ran ACPT, the dev site did not,
+ * and it broke after the pull with no word about why. A plugin installed
+ * here but switched off is fine: the copied list switches it on.
+ */
+export function missingForPull(localList, liveList) {
+  const here = new Set((Array.isArray(localList) ? localList : []).filter(Boolean).map((pl) => pl.dir));
+  return (Array.isArray(liveList) ? liveList : [])
+    .filter((pl) => pl && pl.active && !here.has(pl.dir))
+    .filter((pl) => !LOCAL_AGENT_PLUGINS.includes(pl.dir) && pl.dir !== PLUGIN_SLUG && !PAGE_CACHE_PLUGINS.includes(pl.dir))
+    .map((pl) => ({ dir: pl.dir, name: pl.name || pl.dir, version: pl.version || '' }));
 }
 
 /* ----------------------------------------------------------- endpoints -- */
@@ -1408,8 +1471,7 @@ async function pushDesign(site, { yes, dryRun }) {
     if (code.send.length || media.send.length) await sendPlanned(local, remote, sessions, work, { send: [...code.send, ...media.send] }, ['mu-plugins', 'themes', 'uploads']);
     tick = ticker(`applying the design on ${host}`);
     const applied = await runOnce(remote, 'design_apply', { session: sessions.to });
-    const c = applied.counts;
-    tick.done(`applied: ${(c.create ?? 0) + (c.restore ?? 0)} new, ${(c.update ?? 0) + (c.adopt ?? 0)} changed, ${c.bin ?? 0} removed, ${c.same ?? 0} untouched; saved the old design first`);
+    tick.done(`applied: ${appliedSummary(applied)}; saved the old design first`);
     await settle(remote, sessions.to);
     await noteSeen(site, host, media.target.keys(), media.send);
     console.log(`\n${green(OK)} ${host} has the new design.`);
@@ -1524,6 +1586,16 @@ export async function pullCommand(site, { yes, force, dryRun, positional = [] })
   console.log(`\n${bold('Pull')}  ${remoteInfo.site_url}  ${STEP}  ${localInfo.site_url}`);
   console.log(`  Replaces this local site's database with ${host}'s (${remoteInfo.counts.post} posts, ${remoteInfo.counts.attachment} media items) and fetches its uploads.`);
   console.log(`  ${dim("Kept here: this site's .test address, its admin login and its agent (MCP) wiring.")}`);
+  // A warning, not a refusal: nothing is lost, and the fix (install it here)
+  // works as well after the pull as before it.
+  const missing = missingForPull(localInfo.plugins, remoteInfo.plugins);
+  if (missing.length) {
+    const one = missing.length === 1;
+    console.log(`\n${yellow(WARN)} ${one ? 'A plugin is' : `${missing.length} plugins are`} switched on at ${host} but not installed here:`);
+    for (const pl of missing) console.log(`    ${pl.name}${pl.version ? `  ${dim(pl.version)}` : ''}`);
+    console.log(`  ${dim(`A pull brings the database and uploads, not plugins, so anything built with ${one ? 'it' : 'them'} will not work here.`)}`);
+    console.log(`${cyan(STEP)} Install the same version${one ? '' : 's'} on this site (wp-admin ${STEP} Plugins ${STEP} Add Plugin), before or after the pull.`);
+  }
   // The design lives in the same tables as the stories, so a pull replaces
   // local's design with live's. That loses nothing only when they already
   // match - which is exactly the state a push leaves behind.

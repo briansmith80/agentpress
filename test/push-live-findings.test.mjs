@@ -17,7 +17,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { diffManifests, remoteEndpoint, withoutUnusedThemes, LOCAL_AGENT_OPTIONS, LOCAL_AGENT_TABLES, PLUGIN_FILE, PLUGIN_SLUG } from '../src/push.mjs';
+import { diffManifests, remoteEndpoint, withoutUnusedThemes, LOCAL_AGENT_OPTIONS, LOCAL_AGENT_TABLES, LOCAL_SITE_SETTINGS, appliedSummary, missingForPull, PAGE_CACHE_PLUGINS, PLUGIN_FILE, PLUGIN_SLUG } from '../src/push.mjs';
 
 const read = (rel) => readFile(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
 const KEY = 'a'.repeat(48);
@@ -141,4 +141,62 @@ test('the agent tables are whole names, so another plugin with the same prefix s
   for (const name of LOCAL_AGENT_TABLES) assert.match(name, /^acfw_(oauth_(clients|codes|tokens)|mcp_events)$/);
   assert.ok(!LOCAL_AGENT_TABLES.includes('acfw_'));
   assert.deepEqual(LOCAL_AGENT_OPTIONS, ['agent_connector_for_wp_']);
+});
+
+test('each side keeps its own Oxygen agent access and auto-updates, even where it had none', () => {
+  // Adopting a real site (2026-12-02): a pull brought live's "agent access off" and live's
+  // auto-updates to the dev site, because a fresh scaffold has no row of its own to put back.
+  // As own-option prefixes the copy's rows are removed and only this site's come back.
+  assert.deepEqual(LOCAL_SITE_SETTINGS, ['oxygen_agents_and_mcp_', 'auto_update_plugins', 'auto_update_themes']);
+  // The plugin only accepts plain names (no LIKE wildcards of the caller's choosing).
+  for (const name of LOCAL_SITE_SETTINGS) assert.match(name, /^[A-Za-z0-9_]+$/);
+  // Never the licence: a first full push carries it to an empty live site on purpose.
+  assert.ok(!LOCAL_SITE_SETTINGS.some((n) => /licen[cs]e|api_keys/.test(n)));
+});
+
+test('the receipt counts a match that wrote nothing as untouched', () => {
+  // First push after a pull: every item is matched to live's copy by name, nothing written.
+  // It said "17 changed" while the preview said the design was the same (field report, 2026-12-02).
+  const same = Array.from({ length: 17 }, () => ({ action: 'adopt', changed: [] }));
+  assert.equal(appliedSummary({ changes: same }), '0 new, 0 changed, 0 removed, 17 untouched');
+  const mixed = [{ action: 'adopt', changed: ['_oxygen_data'] }, { action: 'update', changed: ['post_title'] }, { action: 'same', changed: [] }, { action: 'create' }, { action: 'restore' }, { action: 'bin' }];
+  assert.equal(appliedSummary({ changes: mixed }), '2 new, 2 changed, 1 removed, 1 untouched');
+  assert.equal(appliedSummary({ changes: same, site: { selectors: 'update', variables: 'same', global_settings: 'update' } }), '0 new, 0 changed, 0 removed, 17 untouched; updated selectors, global settings');
+});
+
+test('a design push compares what the fingerprint compares: collections and extra design data', async () => {
+  // push status said "differs" while the dry run said "nothing to push": the fingerprint counted
+  // selector/variable collections and design keys live had on its own, the apply did not.
+  const php = (await read(`../src/push/${PLUGIN_SLUG}/${PLUGIN_FILE}`)).replace(/\r\n/g, '\n');
+  const apply = php.slice(php.indexOf('function agentpress_push_op_design_apply'), php.indexOf('function agentpress_push_op_design_undo') > 0 ? php.indexOf('function agentpress_push_op_design_undo') : undefined);
+  assert.ok(apply.includes("getOxySelectorsCollections() === ($bundle['selectors']['collections'] ?? null)"));
+  assert.ok(apply.includes("getVariablesCollections() === ($bundle['variables']['collections'] ?? null)"));
+  assert.ok(apply.includes("!array_key_exists($key, (array) $item['meta']) && metadata_exists('post', $target, $key)"));
+  // Removed only on a real run, never in a dry run.
+  assert.match(apply, /metadata_exists\('post', \$target, \$key\)\) \{\s*\$changed\[\] = \$key;\s*if \(!\$dry\) \{\s*delete_post_meta/);
+  // And the fingerprint itself is untouched, so it still matches a 0.1.11 end's.
+  const hash = php.slice(php.indexOf('function agentpress_push_design_hash'), php.indexOf('function agentpress_push_ref_regex'));
+  assert.ok(hash.includes("return sha1(wp_json_encode([$parts, $bundle['selectors'], $bundle['variables'], $bundle['global_settings'], $front]));"));
+});
+
+test('a pull names plugins switched on at live that this site does not have', () => {
+  // Adopting a real site (2026-12-02): live ran ACPT, the dev site did not, and it broke after the pull.
+  const local = [{ dir: 'oxygen', active: true }, { dir: 'woocommerce', active: false }];
+  const live = [
+    { dir: 'oxygen', name: 'Oxygen', version: '6.2.3', active: true },
+    { dir: 'acpt', name: 'ACPT', version: '2.1.13', active: true },
+    { dir: 'woocommerce', name: 'WooCommerce', version: '11.3.1', active: true }, // installed here, the copy switches it on
+    { dir: 'old-thing', name: 'Old', version: '1', active: false }, // off at live: nothing breaks
+    { dir: 'litespeed-cache', name: 'LiteSpeed Cache', version: '7', active: true }, // the server's, not the site's
+    { dir: 'agent-connector-for-wp', name: 'Agent Connector', version: '1', active: true },
+    { dir: PLUGIN_SLUG, name: 'AgentPress Push', version: '0.1.12', active: true },
+  ];
+  assert.deepEqual(missingForPull(local, live), [{ dir: 'acpt', name: 'ACPT', version: '2.1.13' }]);
+  assert.deepEqual(missingForPull(undefined, undefined), []);
+});
+
+test('the page-cache list matches the plugin', async () => {
+  const php = (await read(`../src/push/${PLUGIN_SLUG}/${PLUGIN_FILE}`)).replace(/\r\n/g, '\n');
+  const body = php.slice(php.indexOf('function agentpress_push_page_cache_plugins'), php.indexOf('function agentpress_push_purge_page_cache'));
+  assert.deepEqual([...body.matchAll(/'([a-z0-9-]+)' =>/g)].map((m) => m[1]), PAGE_CACHE_PLUGINS);
 });

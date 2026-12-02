@@ -81,7 +81,11 @@ export const PREMIUM_PLUGINS = [
   // The Woo integration only hard-requires Oxygen, but it's pointless
   // without WooCommerce itself — `requires` installs wordpress.org deps
   // first (idempotent) when this plugin is selected.
-  { slug: 'breakdance-woocommerce-for-oxygen', filePrefix: 'breakdance-woocommerce-for-oxygen-', label: 'Breakdance WooCommerce for Oxygen (installs WooCommerce too)', requires: ['woocommerce'] },
+  // optIn: never part of a default. `--yes` alone used to install it, so a
+  // brochure site got WooCommerce and its shop pages (field report,
+  // 2026-12-02, a real site adopted into AgentPress). Asked [y/N]; installed
+  // by `--premium=all` or by naming it.
+  { slug: 'breakdance-woocommerce-for-oxygen', filePrefix: 'breakdance-woocommerce-for-oxygen-', label: 'Breakdance WooCommerce for Oxygen (installs WooCommerce too)', requires: ['woocommerce'], optIn: true },
 ];
 
 function fail(step, result) {
