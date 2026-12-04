@@ -23,14 +23,15 @@ import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomBytes, X509Certificate } from 'node:crypto';
-import { HOSTS_PATH, SITES_ENABLED_APACHE, WWW_DIR } from './paths.mjs';
+import { HOSTS_PATH } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 import { psCapture, psQuote } from './win.mjs';
 import { hostsContentEntryAddresses, inferHostnameSuffix, snapshotHosts } from './laragon.mjs';
 
-export const WILDCARD_CONF_PATH = join(SITES_ENABLED_APACHE, 'zzz-agentpress-wildcard.conf');
-const LEGACY_WILDCARD_CONF_PATH = join(SITES_ENABLED_APACHE, 'zzz-katalyst-wildcard.conf'); // pre-rename installs
-const LARAGON_CRT = join(SITES_ENABLED_APACHE, '..', '..', 'ssl', 'laragon.crt');
-const LARAGON_KEY = join(SITES_ENABLED_APACHE, '..', '..', 'ssl', 'laragon.key');
+export const WILDCARD_CONF_PATH = join(ENV.apacheVhostDir, 'zzz-agentpress-wildcard.conf');
+const LEGACY_WILDCARD_CONF_PATH = join(ENV.apacheVhostDir, 'zzz-katalyst-wildcard.conf'); // pre-rename installs
+const LARAGON_CRT = ENV.sslCert;
+const LARAGON_KEY = ENV.sslKey;
 
 export function wildcardConfInstalled() {
   return existsSync(WILDCARD_CONF_PATH) || existsSync(LEGACY_WILDCARD_CONF_PATH);
@@ -92,7 +93,7 @@ export async function certCoversHostname(hostname) {
 
 async function generateWildcardConf() {
   const { suffix } = await inferHostnameSuffix();
-  const www = WWW_DIR.replace(/\\/g, '/');
+  const www = ENV.sitesRoot.replace(/\\/g, '/');
   const crt = LARAGON_CRT.replace(/\\/g, '/');
   const key = LARAGON_KEY.replace(/\\/g, '/');
   // The 443 vhost is only EMITTED when the cert pair exists — a
@@ -213,7 +214,7 @@ export async function wildcardActive({ tls = false } = {}) {
   const { suffix } = await inferHostnameSuffix();
   const name = `ap-probe-${randomBytes(4).toString('hex')}`;
   const token = randomBytes(12).toString('hex');
-  const dir = join(WWW_DIR, name, 'public');
+  const dir = join(ENV.sitesRoot, name, 'public');
   try {
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, 'agentpress-probe.txt'), token, 'utf8');
@@ -222,7 +223,7 @@ export async function wildcardActive({ tls = false } = {}) {
   } catch {
     return false;
   } finally {
-    await rm(join(WWW_DIR, name), { recursive: true, force: true }).catch(() => {});
+    await rm(join(ENV.sitesRoot, name), { recursive: true, force: true }).catch(() => {});
   }
 }
 

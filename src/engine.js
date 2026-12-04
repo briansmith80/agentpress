@@ -5,7 +5,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { banner, bold, cyan, dim, green, pink, red, yellow, BAD, INFO, OK, STEP, WARN } from './ansi.mjs';
 import { runDoctor } from './doctor.mjs';
-import { AGENTPRESS_HOME, HOSTS_PATH, LARAGON_ROOT, REGISTRY_PATH, SCAFFOLD_LOCK_PATH, WWW_DIR } from './paths.mjs';
+import { AGENTPRESS_HOME, HOSTS_PATH, REGISTRY_PATH, SCAFFOLD_LOCK_PATH } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 import { findCollisions, validateSiteName } from './names.mjs';
 import {
   findVhostForProject,
@@ -65,7 +66,7 @@ const CLI = RUNNING_FROM_PACKAGE ? 'npx create-agentpress' : `node ${join(ENGINE
  * sequences in both). Scaffolded sites get the absolute path because
  * usr\bin is only on PATH when Laragon's "Add to Path" was applied.
  */
-const WP_BAT_ESCAPED = join(LARAGON_ROOT, 'usr', 'bin', 'wp.bat').replace(/\\/g, '\\\\');
+const WP_BAT_ESCAPED = join(ENV.toolsBin, 'wp.bat').replace(/\\/g, '\\\\');
 
 /**
  * This checkout's index.js for the site menu's Live site items, or '' when
@@ -904,7 +905,7 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
     // isn't — see verifyDocroot below.
     await writeFile(join(stagingDir, '.htaccess'), 'Require all denied\n');
 
-    await mkdir(WWW_DIR, { recursive: true });
+    await mkdir(ENV.sitesRoot, { recursive: true });
     await renameWithRetry(stagingDir, projectDir);
     console.log(`${green(OK)} Project created at ${projectDir}`);
 
@@ -1479,7 +1480,7 @@ async function finishExtras({ name, hostname, projectDir, extraPlugins = [], pre
 async function resumeCommand(name, { flags = {} } = {}) {
   // Resolved before the plugin flags below, because readPendingSelection needs
   // the project directory to find the interrupted scaffold's parked choices.
-  const projectDir = join(WWW_DIR, name);
+  const projectDir = join(ENV.sitesRoot, name);
   if (!(await fileExists(projectDir))) {
     bail(`${red(BAD)} No folder at ${projectDir} — nothing to resume. Use the normal scaffold command instead.`);
     return;
@@ -2032,9 +2033,9 @@ async function destroyCommand({ yes }) {
   // Containment: only ever delete a direct child of Laragon's www — never a
   // drive root, a home directory, or something reached via an odd cwd.
   const parent = resolve(cwd, '..');
-  if (resolve(cwd) === resolve(WWW_DIR) || parent.toLowerCase() !== resolve(WWW_DIR).toLowerCase()) {
+  if (resolve(cwd) === resolve(ENV.sitesRoot) || parent.toLowerCase() !== resolve(ENV.sitesRoot).toLowerCase()) {
     bail(
-      `${red(BAD)} Refusing to destroy ${cwd} — destroy only removes a site directly inside ${WWW_DIR}.\n` +
+      `${red(BAD)} Refusing to destroy ${cwd} — destroy only removes a site directly inside ${ENV.sitesRoot}.\n` +
         '  cd into the site folder itself and try again.',
     );
     return;
@@ -2759,7 +2760,7 @@ export function refuseInvocation(args) {
       ` ${extra.map((e) => `"${e}"`).join(', ')}.\n` +
       '  This is a refusal because it used to be ignored SILENTLY: with --yes,\n' +
       '  `destroy <other-site>` destroyed the folder you were IN, not the one you named.\n' +
-      `  To act on ${extra[0]}:  cd ${join(WWW_DIR, extra[0])}   then re-run \`${CLI} ${args.command}\`.`
+      `  To act on ${extra[0]}:  cd ${join(ENV.sitesRoot, extra[0])}   then re-run \`${CLI} ${args.command}\`.`
     );
   }
 

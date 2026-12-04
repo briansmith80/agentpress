@@ -9,7 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { firstPhpDiagnostic, runWp, stripPhpDiagnostics } from './wp.mjs';
 import { psRun } from './win.mjs';
-import { LARAGON_ROOT } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 
 const APP_PASSWORD_NAME = 'agentpress';
 // WordPress mints these as wp_generate_password( 24, false ) — alphanumerics
@@ -19,7 +19,7 @@ const APP_PASSWORD_SHAPE = /^[A-Za-z0-9]{16,64}$/;
 // Both spellings are ours: pre-rename sites carry the old name, and destroy
 // used to try to remove it separately. One list means revocation covers both.
 export const APP_PASSWORD_NAMES = [APP_PASSWORD_NAME, 'katalyst-laragon'];
-const LARAGON_CRT = join(LARAGON_ROOT, 'etc', 'ssl', 'laragon.crt');
+const LARAGON_CRT = ENV.sslCert;
 // Pinned versions, not @latest — these resolve at every agent session
 // start, so an upstream breaking release would instantly break MCP for
 // every EXISTING site on every machine with zero local change. Bump

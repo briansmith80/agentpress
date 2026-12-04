@@ -1,7 +1,8 @@
 // Site-name validation and collision checking.
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { HOSTS_PATH, WWW_DIR, STAGING_DIR, REGISTRY_PATH } from './paths.mjs';
+import { HOSTS_PATH, STAGING_DIR, REGISTRY_PATH } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 import { findVhostForHostname, findVhostForProject, hostsEntryAddresses, inferHostnameSuffix, isLoopbackAddress } from './laragon.mjs';
 
 const RESERVED = new Set(['con', 'prn', 'aux', 'nul']);
@@ -83,7 +84,7 @@ export async function findCollisions(name) {
     registry: false,
     staging: false,
   };
-  const projectDir = join(WWW_DIR, name);
+  const projectDir = join(ENV.sitesRoot, name);
   const stagingDir = join(STAGING_DIR, name);
 
   if (await exists(projectDir)) {

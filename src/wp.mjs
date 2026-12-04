@@ -4,15 +4,14 @@
 // separators (e.g. the AdminLoginLink FQCN used later). Spawning php.exe
 // directly against wp-cli.phar with shell:false sidesteps all of that.
 import { spawn } from 'node:child_process';
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { LARAGON_ROOT, WP_CLI_CACHE_DIR } from './paths.mjs';
+import { WP_CLI_CACHE_DIR } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 
-const FCGID_CONF = join(LARAGON_ROOT, 'etc', 'apache2', 'fcgid.conf');
-const PHP_BASE = join(LARAGON_ROOT, 'bin', 'php');
-const USR_BIN = join(LARAGON_ROOT, 'usr', 'bin');
+const USR_BIN = ENV.toolsBin;
 const WP_CLI_BAT = join(USR_BIN, 'wp.bat');
 // PINNED to a specific WP-CLI release, with the digest WP-CLI publishes
 // alongside it (verified to match the real artifact before being embedded
@@ -29,7 +28,7 @@ const WP_CLI_URL = `https://github.com/wp-cli/wp-cli/releases/download/v${WP_CLI
 export const WP_CLI_PHAR = join(USR_BIN, `wp-cli-${WP_CLI_VERSION}.phar`);
 const WP_CLI_SHA512 = 'be928f6b8ca1e8dfb9d2f4b75a13aa4aee0896f8a9a0a1c45cd5d2c98605e6172e6d014dda2e27f88c98befc16c040cbb2bd1bfa121510ea5cdf5f6a30fe8832';
 
-export { LARAGON_ROOT, WP_CLI_CACHE_DIR };
+export { WP_CLI_CACHE_DIR };
 
 // PHP's CLI SAPI sends display_errors output to STDOUT, not stderr — so every
 // diagnostic PHP emits lands in the exact buffer we read VALUES out of, and
@@ -123,47 +122,20 @@ async function exists(p) {
 }
 
 /**
- * Resolve the exact php.exe Apache actually serves PHP with (read from
- * fcgid.conf's FcgidWrapper), not whatever "php" happens to resolve to on
- * PATH — those two can and do differ (verified: PATH = 8.4.14, mod_php.conf
- * (unused) = 8.3.16, Laragon Terminal PATH = 8.3.16, fcgid.conf = 8.4.14).
+ * The php.exe that really serves pages, as the environment reports it (for
+ * Laragon: read from fcgid.conf, see env/laragon.mjs for why PATH is not
+ * trusted). Cached per process.
  */
 export async function resolvePhpExe() {
   if (cachedPhpExe) return cachedPhpExe;
-  try {
-    const conf = await readFile(FCGID_CONF, 'utf8');
-    const m = conf.match(/FcgidWrapper\s+"([^"]+)\/php-cgi\.exe"/i);
-    if (m) {
-      const exe = join(m[1].replace(/\//g, '\\'), 'php.exe');
-      if (await exists(exe)) {
-        cachedPhpExe = exe;
-        return exe;
-      }
-    }
-  } catch {
-    // fall through to directory scan
-  }
-  const dirs = (await readdir(PHP_BASE)).sort(compareVersionsDesc);
-  for (const d of dirs) {
-    const exe = join(PHP_BASE, d, 'php.exe');
-    if (await exists(exe)) {
-      cachedPhpExe = exe;
-      return exe;
-    }
-  }
-  throw new Error(`No php.exe found under ${PHP_BASE}`);
+  cachedPhpExe = await ENV.findPhpExe();
+  return cachedPhpExe;
 }
 
-/** Numeric-aware descending sort for versioned dir names — a plain string sort puts "php-8.9" above "php-8.10". */
-export function compareVersionsDesc(a, b) {
-  const numsA = (a.match(/\d+/g) || []).map(Number);
-  const numsB = (b.match(/\d+/g) || []).map(Number);
-  for (let i = 0; i < Math.max(numsA.length, numsB.length); i += 1) {
-    const diff = (numsB[i] ?? -1) - (numsA[i] ?? -1);
-    if (diff !== 0) return diff;
-  }
-  return b.localeCompare(a);
-}
+// Lives in versions.mjs so env/ can sort version folders without importing
+// this module; re-exported because doctor, engine, mysql and a test import it
+// from here.
+export { compareVersionsDesc } from './versions.mjs';
 
 export async function phpVersion() {
   const { stdout } = await runPhpCode('echo PHP_VERSION;');

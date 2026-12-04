@@ -32,12 +32,11 @@
 //      another thing to wait out within its budget), and if it's still down
 //      when time runs out, tell the user to check Laragon — nothing here
 //      starts a service on its own initiative.
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { HOSTS_PATH, LARAGON_EXE, SITES_ENABLED_APACHE, BACKUPS_DIR } from './paths.mjs';
+import { HOSTS_PATH, BACKUPS_DIR } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 import { processRunning, psCapture, sleep, tcpProbe } from './win.mjs';
 import { MYSQL_PORT } from './mysql.mjs';
 import { spawnCapture } from './wp.mjs';
@@ -47,7 +46,7 @@ function normalizePath(p) {
 }
 
 export async function laragonRunning() {
-  return processRunning('laragon');
+  return ENV.managerRunning();
 }
 
 /** A single TCP probe can flake under load (observed twice live: one false "not listening" while curl 200'd concurrently) — a genuinely closed port fails all retries in ~1.2s, so retry before declaring it down. */
@@ -126,7 +125,7 @@ export async function preflight() {
   return {
     ready: running && apache && webServer === 'apache',
     laragonRunning: running,
-    laragonInstalled: existsSync(LARAGON_EXE),
+    laragonInstalled: ENV.installed(),
     apacheUp: apache,
     mysqlUp: mysql,
     webServer,
@@ -168,7 +167,7 @@ export async function testApacheConfig() {
 export async function inferHostnameSuffix() {
   let names;
   try {
-    names = await readdir(SITES_ENABLED_APACHE);
+    names = await readdir(ENV.apacheVhostDir);
   } catch {
     return { suffix: '.test', votes: 0, sample: 0 };
   }
@@ -202,13 +201,13 @@ export async function findVhostForProject(projectDir) {
   const target = normalizePath(projectDir);
   let files;
   try {
-    files = await readdir(SITES_ENABLED_APACHE);
+    files = await readdir(ENV.apacheVhostDir);
   } catch {
     return null;
   }
   for (const f of files) {
     if (!f.toLowerCase().endsWith('.conf')) continue;
-    const full = join(SITES_ENABLED_APACHE, f);
+    const full = join(ENV.apacheVhostDir, f);
     let content;
     try {
       content = await readFile(full, 'utf8');
@@ -252,13 +251,13 @@ export async function findVhostForHostname(hostname) {
   const needle = hostname.toLowerCase();
   let files;
   try {
-    files = await readdir(SITES_ENABLED_APACHE);
+    files = await readdir(ENV.apacheVhostDir);
   } catch {
     return null;
   }
   for (const f of files) {
     if (!f.toLowerCase().endsWith('.conf')) continue;
-    const full = join(SITES_ENABLED_APACHE, f);
+    const full = join(ENV.apacheVhostDir, f);
     let content;
     try {
       content = await readFile(full, 'utf8');
@@ -361,26 +360,13 @@ export async function snapshotHosts() {
 }
 
 /**
- * Fire-and-forget by design (see file header, point 1) — spawn detached and
- * return immediately. Do NOT await exit; the caller must poll for effects.
- * The 'error' listener matters: without it, a missing/invalid laragon.exe
- * (wrong LARAGON_ROOT) emits an unhandled 'error' event that kills the whole
- * Node process OUTSIDE any try/catch, leaking the scaffold lock. Preflight
- * gates on laragonInstalled, so this firing means something raced us — log
- * and let the poll time out with its own advice.
+ * Ask the environment to pick up a new site folder. Fire-and-forget (see file
+ * header, point 1): this returns at once and the caller must poll for the
+ * effects. The launch itself, and why it must never throw, is in
+ * env/laragon.mjs.
  */
 export function triggerReload() {
-  let child;
-  try {
-    child = spawn(LARAGON_EXE, ['reload'], { detached: true, stdio: 'ignore', shell: false });
-  } catch (err) {
-    console.log(`  (could not launch ${LARAGON_EXE}: ${err.message})`);
-    return;
-  }
-  child.on('error', (err) => {
-    console.log(`  (could not launch ${LARAGON_EXE}: ${err.message})`);
-  });
-  child.unref();
+  ENV.reloadVhosts();
 }
 
 /**
@@ -488,7 +474,7 @@ export async function repairVhost(vhostInfo, projectDir) {
   const rewritten = content.replace(/define\s+ROOT\s+"[^"]+"/i, `define ROOT "${fixedRoot}"`);
   let targetFile = vhostInfo.file;
   if (vhostInfo.isAuto) {
-    targetFile = join(SITES_ENABLED_APACHE, vhostInfo.filename.replace(/^auto\./i, ''));
+    targetFile = join(ENV.apacheVhostDir, vhostInfo.filename.replace(/^auto\./i, ''));
   }
   await writeFile(targetFile, rewritten, 'utf8');
   if (targetFile !== vhostInfo.file) {

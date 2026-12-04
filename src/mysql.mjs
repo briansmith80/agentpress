@@ -18,15 +18,13 @@
 //   - Connections always target 127.0.0.1, never "localhost" — my.ini's
 //     socket path is meaningless on Windows, and "localhost" can resolve to
 //     ::1 or take a named-pipe path.
-import { readdir, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { LARAGON_ROOT } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 import { psCapture } from './win.mjs';
-import { compareVersionsDesc, spawnCapture } from './wp.mjs';
+import { spawnCapture } from './wp.mjs';
 import { generatePassword } from './secrets.mjs';
-
-const MYSQL_BASE = join(LARAGON_ROOT, 'bin', 'mysql');
 
 /** Laragon defaults to 3306, but users with a system MySQL commonly move it (3307/3308) — overridable rather than dead-ending them. */
 export const MYSQL_PORT = Number(process.env.AGENTPRESS_MYSQL_PORT ?? process.env.KATALYST_MYSQL_PORT) || 3306;
@@ -68,24 +66,11 @@ export async function resolveMysqlClientExe() {
       }
     }
   }
-  // The daemon isn't running (or its dir has no client) — fall back to the
-  // highest-version client under bin/mysql/*/bin on disk.
-  let dirs;
-  try {
-    dirs = (await readdir(MYSQL_BASE)).sort(compareVersionsDesc);
-  } catch {
-    throw new Error(`No MySQL installation found under ${MYSQL_BASE}`);
-  }
-  for (const d of dirs) {
-    for (const name of CLIENT_EXE_NAMES) {
-      const exe = join(MYSQL_BASE, d, 'bin', name);
-      if (await exists(exe)) {
-        cachedMysqlClientExe = exe;
-        return exe;
-      }
-    }
-  }
-  throw new Error(`No mysql.exe/mariadb.exe found under ${MYSQL_BASE}`);
+  // The daemon isn't running (or its dir has no client) — fall back to what
+  // the environment finds on disk. Throws, naming the folder it looked in,
+  // when there is nothing.
+  cachedMysqlClientExe = await ENV.findMysqlClientOnDisk();
+  return cachedMysqlClientExe;
 }
 
 export function escapeSqlString(s) {

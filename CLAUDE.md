@@ -128,6 +128,16 @@ entry "doesn't point at this site" and left Codex wired to a site that was gone.
 `codexWordpressUrl` now reads the address from the config file. Proven live: destroy
 reported "MCP entries removed for: codex" and the file held no trace of the test site.
 
+**And `~/.config/opencode/opencode.json`, and `~/.cursor/mcp.json`, when those agents are
+installed.** They are machine-global in the same way, and this recipe did not name them.
+On 2026-12-04 a test scaffold repointed OpenCode's `wordpress` entry and the destroy then
+removed it together with its `playwright` entry: the file's `mcp` block came back empty,
+with no snapshot to restore from. It was rebuilt with `configureOpenCode` from the site
+and login the restored Codex config held, on the reading that both had pointed at the
+same site (the scaffold had said "Some agents were pointed at … and now point here").
+Snapshot every file `MCP_CONFIGURERS` in `src/mcp.mjs` writes, not a list kept here by
+hand.
+
 Expect a **UAC prompt** for the hosts-file write. Declining is non-fatal (the tool prints the
 line to add by hand and completes).
 

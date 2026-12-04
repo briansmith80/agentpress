@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { runWp, spawnCapture, stripPhpDiagnostics } from './wp.mjs';
-import { LARAGON_ROOT } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 import { psCapture } from './win.mjs';
 import { yellow, WARN } from './ansi.mjs';
 import { parseDbHost, runMysql } from './mysql.mjs';
@@ -28,7 +28,7 @@ async function resolveTarExe() {
   if (cachedTarExe) return cachedTarExe;
   const candidates = [
     'C:\\Windows\\System32\\tar.exe', // built in since Windows 10 1803
-    join(LARAGON_ROOT, 'bin', 'git', 'usr', 'bin', 'tar.exe'),
+    ENV.bundledTar,
   ];
   for (const c of candidates) {
     if (await exists(c)) {

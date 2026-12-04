@@ -12,7 +12,7 @@ import { removeDirSafely } from './junctions.mjs';
 import { dropDatabase, parseDbHost, resolveRootCredential } from './mysql.mjs';
 import { revokeAppPasswords } from './mcp.mjs';
 import { psRun } from './win.mjs';
-import { WWW_DIR } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 
 /**
  * Split on either line ending — see engine.js's copy. A CRLF-normalised .env
@@ -351,10 +351,10 @@ export async function destroySite({ projectDir, onStep, registeredHostname = nul
   // Windows can't rmdir a directory that's a live process's cwd — a real
   // hit, not just a test artifact: the natural way to run this command is
   // `cd` into the site first, which is exactly that state. Step out before
-  // removing; WWW_DIR is always a safe ancestor to land on.
+  // removing; ENV.sitesRoot is always a safe ancestor to land on.
   const normalize = (p) => p.replace(/[/\\]+$/, '').toLowerCase();
   if (normalize(process.cwd()) === normalize(projectDir) || normalize(process.cwd()).startsWith(`${normalize(projectDir)}\\`)) {
-    process.chdir(WWW_DIR);
+    process.chdir(ENV.sitesRoot);
   }
   await removeDirSafely(projectDir);
 

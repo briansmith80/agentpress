@@ -12,7 +12,8 @@
 // the RAW label and colour afterwards — `green(label).padEnd(26)` silently
 // loses 9 columns of alignment. `row()` is the only place that does either.
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { LARAGON_ROOT, HOSTS_PATH, WWW_DIR, PREMIUM_PLUGINS_DIR } from './paths.mjs';
+import { HOSTS_PATH, PREMIUM_PLUGINS_DIR } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 import { WP_CLI_PHAR, compareVersionsDesc, phpVersion, resolvePhpExe, runPhpCode, spawnCapture, wpCliPresent } from './wp.mjs';
 import { apacheUp, inferHostnameSuffix, laragonRunning, mysqlUp, preflight, sslPortUp } from './laragon.mjs';
 import { MYSQL_PORT, resolveMysqlClientExe, resolveRootCredential } from './mysql.mjs';
@@ -96,7 +97,7 @@ function parsePhpBytes(value) {
 
 async function existingSiteNames() {
   try {
-    const entries = await readdir(WWW_DIR, { withFileTypes: true });
+    const entries = await readdir(ENV.sitesRoot, { withFileTypes: true });
     return entries.filter((e) => e.isDirectory()).map((e) => e.name);
   } catch {
     return [];
@@ -125,7 +126,7 @@ async function sitesMissingAuthPassthrough(names) {
   for (const name of names) {
     let content;
     try {
-      content = await readFile(join(WWW_DIR, name, 'public', '.htaccess'), 'utf8');
+      content = await readFile(join(ENV.sitesRoot, name, 'public', '.htaccess'), 'utf8');
     } catch {
       continue;
     }
@@ -201,12 +202,12 @@ export async function runDoctor({ cli = 'node index.js', version = null } = {}) 
     row('create-agentpress', value, status);
   }
 
-  if (await exists(LARAGON_ROOT)) {
-    row('Laragon root', LARAGON_ROOT, 'ok');
+  if (await exists(ENV.root)) {
+    row('Laragon root', ENV.root, 'ok');
   } else {
     blocked(
       'Laragon root',
-      `${LARAGON_ROOT} — NOT FOUND. If Laragon lives elsewhere, set AGENTPRESS_LARAGON_ROOT to its folder.`,
+      `${ENV.root} — NOT FOUND. If Laragon lives elsewhere, set AGENTPRESS_LARAGON_ROOT to its folder.`,
       'Laragon root not found',
     );
   }
@@ -342,7 +343,7 @@ export async function runDoctor({ cli = 'node index.js', version = null } = {}) 
     // AGENTPRESS_LARAGON_ROOT exists for.
     blocked(
       'PHP',
-      `no PHP found under the resolved Laragon root — check ${join(LARAGON_ROOT, 'bin', 'php')} exists, or set AGENTPRESS_LARAGON_ROOT to the right folder (${err.message})`,
+      `no PHP found under the resolved Laragon root — check ${join(ENV.root, 'bin', 'php')} exists, or set AGENTPRESS_LARAGON_ROOT to the right folder (${err.message})`,
       'no PHP found under Laragon — set AGENTPRESS_LARAGON_ROOT, or repair the Laragon install',
     );
   }
@@ -506,7 +507,7 @@ export async function runDoctor({ cli = 'node index.js', version = null } = {}) 
     } catch (err) {
       blocked(
         'MySQL client',
-        `no mysql.exe found under the resolved Laragon root — check ${join(LARAGON_ROOT, 'bin', 'mysql')} exists, or set AGENTPRESS_LARAGON_ROOT to the right folder (${err.message})`,
+        `no mysql.exe found under the resolved Laragon root — check ${join(ENV.root, 'bin', 'mysql')} exists, or set AGENTPRESS_LARAGON_ROOT to the right folder (${err.message})`,
         'no MySQL client found under Laragon — set AGENTPRESS_LARAGON_ROOT, or repair the Laragon install',
       );
     }

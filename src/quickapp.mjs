@@ -4,9 +4,10 @@
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BACKUPS_DIR, LARAGON_ROOT } from './paths.mjs';
+import { BACKUPS_DIR } from './paths.mjs';
+import { ENV } from './env/index.mjs';
 
-const SITES_CONF = join(LARAGON_ROOT, 'usr', 'sites.conf');
+const SITES_CONF = ENV.quickAppConf;
 const ENTRY_NAME = 'AgentPress';
 // The real clone-based invocation, resolved from this file's own location —
 // the previous `npx create-agentpress %s` pointed at an npm package
