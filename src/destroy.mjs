@@ -13,6 +13,7 @@ import { dropDatabase, parseDbHost, resolveRootCredential } from './mysql.mjs';
 import { revokeAppPasswords } from './mcp.mjs';
 import { psRun } from './win.mjs';
 import { ENV } from './env/index.mjs';
+import { siteEnvironmentProblem } from './env/site.mjs';
 
 /**
  * Split on either line ending — see engine.js's copy. A CRLF-normalised .env
@@ -228,8 +229,13 @@ function hostOf(url) {
  *
  * Returns the reasons to refuse, in plain words; empty means go ahead.
  */
-export function destroyTargetProblems({ projectDir, env, registeredHostname = null }) {
+export function destroyTargetProblems({ projectDir, env, registeredHostname = null, registeredEnvironment = null, currentEnv = ENV.name }) {
   const problems = [];
+  // First, because the database the next lines vouch for is on 127.0.0.1:3306
+  // under BOTH environments: the wrong one would drop a same-named database
+  // on the other server.
+  const envProblem = siteEnvironmentProblem(env, currentEnv, registeredEnvironment);
+  if (envProblem) problems.push(envProblem.replace(/\n\s*/g, ' '));
   const folder = basename(projectDir).toLowerCase();
   const dbHost = String(parseDbHost(env.DB_HOST).host).toLowerCase();
   if (!/^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost)$/.test(dbHost)) {
@@ -242,11 +248,11 @@ export function destroyTargetProblems({ projectDir, env, registeredHostname = nu
   return problems;
 }
 
-export async function destroySite({ projectDir, onStep, registeredHostname = null }) {
+export async function destroySite({ projectDir, onStep, registeredHostname = null, registeredEnvironment = null }) {
   const env = parseEnvFile(await readFile(join(projectDir, '.env'), 'utf8'));
   // Checked here as well as in the command, so no future caller can reach
   // the steps below without it.
-  const problems = destroyTargetProblems({ projectDir, env, registeredHostname });
+  const problems = destroyTargetProblems({ projectDir, env, registeredHostname, registeredEnvironment });
   if (problems.length) throw new Error(`Refusing to destroy: ${problems.join(' ')}`);
   let cfg = { agents: [] };
   try {
@@ -317,7 +323,11 @@ export async function destroySite({ projectDir, onStep, registeredHostname = nul
     };
   }
 
-  onStep?.('removing the vhost…');
+  // Our stack has no vhost per site (the wildcard serves them all), so the
+  // step it shows is the one it does: taking the name off the certificate,
+  // further down. The lookup still runs: a conf left by hand is still ours
+  // to remove.
+  if (!ENV.restartsItself) onStep?.('removing the vhost…');
   const vhost = await findVhostForProject(projectDir);
   if (vhost) await rm(vhost.file, { force: true });
 
@@ -345,6 +355,15 @@ export async function destroySite({ projectDir, onStep, registeredHostname = nul
       reason: err.message,
     }));
     if (!hostsEntry.ok) onStep?.(`  (hosts entry not removed: ${hostsEntry.reason})`);
+  }
+
+  // Our own stack lists every site by name on its certificate. Take this one
+  // off, or the list only ever grows. Never fatal, and nothing on Laragon:
+  // it drops the name itself on its next restart.
+  if (env.SITE_HOST) {
+    if (ENV.restartsItself) onStep?.("taking the site's name off the HTTPS certificate…");
+    const uncovered = await ENV.uncoverHostname(env.SITE_HOST);
+    if (!uncovered.ok) onStep?.(`  (the site's name is still on the HTTPS certificate: ${uncovered.reason})`);
   }
 
   onStep?.('removing the project directory…');

@@ -23,6 +23,11 @@ const ENTRY_LINE = RUNNING_FROM_PACKAGE
   : `${ENTRY_NAME}=node "${INDEX_JS}" "%s" --yes`;
 
 export async function registerQuickApp() {
+  // Quick app is a menu inside Laragon. An environment without Laragon has
+  // no such file, and `null` handed to readFile is a TypeError, not ENOENT.
+  if (!SITES_CONF) {
+    return { added: false, reason: `Quick app is a Laragon feature, and this machine is set to use the ${ENV.label}` };
+  }
   let content;
   try {
     content = await readFile(SITES_CONF, 'utf8');

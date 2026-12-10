@@ -25,9 +25,12 @@ on Windows: Apache + MySQL + PHP + Node.
 
 **Prerequisites**
 
-- Windows with [Laragon](https://laragon.org) installed and running **Apache** (not Nginx)
-  and **MySQL**. The default `C:\laragon` install location is auto-detected; anywhere else
-  works too (set `AGENTPRESS_LARAGON_ROOT` if detection can't find it).
+- Windows, with ONE of these to serve the sites:
+  - [Laragon](https://laragon.org) running **Apache** (not Nginx) and **MySQL**. The default
+    `C:\laragon` install location is auto-detected; anywhere else works too (set
+    `AGENTPRESS_LARAGON_ROOT` if detection can't find it).
+  - Or nothing at all: `setup` offers to install this tool's own Apache, PHP and MariaDB.
+    See [Without Laragon](#without-laragon) below.
 - Node.js 18 or newer.
 - Optional: the [GitHub CLI](https://cli.github.com) (`gh`) — only used to auto-sync premium
   plugin zips, everything else works without it.
@@ -71,6 +74,33 @@ was not live when the site was scaffolded.
 To turn it on: enable SSL in Laragon's menu, re-run `setup`, then do the one-time
 **Stop All → Start All** if it says the running Apache predates the conf. `doctor` reports
 TCP :443 and whether the certificate pair is present.
+
+### Without Laragon
+
+Laragon is free for non-commercial use only; a commercial licence is needed otherwise (see
+[laragon.org](https://laragon.org)). If you would rather not use it, AgentPress can run its
+own stack: Apache 2.4, PHP 8.4 and MariaDB 11.8, downloaded from each project's own site
+and checked against pinned SHA-256 digests. About 145 MB to download.
+
+```bash
+npx create-agentpress@latest setup    # no Laragon here: offers to install the stack
+```
+
+- **One stack for the whole PC**, shared by every site. It lives in
+  `%LOCALAPPDATA%\agentpress` (`AGENTPRESS_STACK_ROOT` to move it). Sites go in `C:\Sites`
+  unless you pick another folder when `setup` asks.
+- **Same ports as Laragon** (80, 443, 3306), so only one of the two runs at a time. Start
+  and stop it with `stack start` and `stack stop`. It does not start with Windows yet.
+- **Both installed?** `setup` asks once which one runs your sites, and remembers. Switch
+  with `setup --env=laragon` or `setup --env=own`. `--env=` on any other command
+  overrides it for that one run.
+- **A site stays where it was made.** Each site's `.env` records its environment
+  (`SITE_ENV`). A command run on the other one refuses and tells you which `--env=` to
+  use: both databases answer on port 3306, so the wrong one could be reached.
+- **https:** the stack signs its certificates with its own local authority, which Windows
+  does not trust yet, so the browser warns. http works without a warning.
+- `stack status` shows what is installed and running; `stack update` and `stack remove`
+  (add `--data` to delete the databases too) do what they say.
 
 **First scaffold — what to expect**
 

@@ -2,7 +2,8 @@
 
 AgentPress (`create-agentpress`) is a **local development tool for Windows**. You run it
 deliberately (`npx create-agentpress@latest my-site`) and it scaffolds a WordPress site into
-[Laragon](https://laragon.org)'s `www` directory **on your own machine**. It has zero runtime
+[Laragon](https://laragon.org)'s `www` directory, or the sites folder of this tool's own
+stack, **on your own machine**. It has zero runtime
 npm dependencies.
 
 This page exists because a tool that automates local WordPress setup necessarily does several
@@ -60,6 +61,36 @@ references are given so you don't have to take our word for it.
 | Discovers MySQL root credentials | `src/mysql.mjs` | Tries empty then `"root"` (Laragon's defaults) to create a **per-site database and dedicated user**. Root is never written into any scaffolded site. Overridable with `AGENTPRESS_MYSQL_ROOT_PASSWORD`. |
 | Writes agent MCP configs | `src/mcp.mjs` | Registers the site as an MCP server: into the site's own `.mcp.json` for Claude Code, into home-directory configs for Cursor / Codex / OpenCode. The feature. |
 | **Edits a third-party plugin's PHP** | `src/plugins.mjs` (`patchOxygenHtmlToPage`) | The only place this tool modifies code it did not write. Oxygen's `html-to-page` fails on **every** input on libxml ≥ 2.10 (a `<meta charset>` prefix with `LIBXML_HTML_NOIMPLIED` raises a spurious "Memory allocation failed"), and it is the builder's documented primary tool. One line is replaced with an XML encoding declaration. It matches the **exact** known-broken string or refuses aloud, checks the libxml version first, keeps the original as `html-to-page.php.agentpress-bak`, comments the change in the file, never fails a scaffold, and stops applying itself the moment Oxygen ships a fix. Skip it with `--premium=none`. |
+
+## Our own stack (instead of Laragon)
+
+Since 1.14.0 the tool can install and run its own Apache, PHP and MariaDB (`stack install`,
+or `setup` on a PC without Laragon). That makes keeping those three programs patched **this
+tool's job** on such a PC: a new version of AgentPress pins newer builds, and `stack update`
+installs them. Run it after updating the tool.
+
+- **What is downloaded, from where** (`src/stack/pins.mjs`): PHP from `downloads.php.net`,
+  MariaDB from `downloads.mariadb.org` (or `archive.mariadb.org`), Apache and `mod_fcgid`
+  from `apachelounge.com`. Exact versions and addresses, never "latest".
+- **How it is checked:** every file against a SHA-256 written into the source. A file whose
+  digest does not match is not unpacked. PHP's and MariaDB's digests match what those
+  projects publish; Apache's matches Apache Lounge's checksum file. `mod_fcgid` has no
+  published checksum, so its digest is of the file as downloaded on 2026-12-04: it guards
+  against the file changing later, not against it having been wrong that day.
+- **What listens where:** Apache on `127.0.0.1:80` and `127.0.0.1:443`, MariaDB on
+  `127.0.0.1:3306` (`--bind-address=127.0.0.1`). Nothing listens on another address.
+- **MariaDB root** gets a random password at install, kept in a file under the stack's data
+  folder. Laragon's root has none unless you set one.
+- **The local certificate authority** is made with the `openssl.exe` that ships with Apache.
+  It may only sign names under the local suffix (`nameConstraints = critical`, `.test`), so
+  its key, which sits in a file your programs can read, cannot sign for a real domain. The
+  tool does not ask Windows to trust it yet.
+- **Folders it owns** carry a marker file. A folder without one, or a junction, is never
+  written into or deleted by `stack remove`. The sites folder may not sit inside the stack's.
+- **Which server a command reaches:** both environments use port 3306, so each site records
+  the environment that made it (`SITE_ENV` in its `.env`). `destroy`, `update`, `rewire`,
+  `resume`, `push` and `pull` refuse a site from the other environment rather than reach the
+  wrong database server.
 
 ## Push and pull
 

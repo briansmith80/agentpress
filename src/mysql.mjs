@@ -56,6 +56,14 @@ let cachedMysqlClientExe = null;
 
 export async function resolveMysqlClientExe() {
   if (cachedMysqlClientExe) return cachedMysqlClientExe;
+  // Our own stack has exactly one client and it is the right one whatever
+  // else is running. The lookup below takes the FIRST database server
+  // Windows lists, and with a Laragon MySQL up on another port that was
+  // Laragon's mysql.exe talking to our MariaDB (seen 2026-12-04).
+  if (ENV.clientFromDisk) {
+    cachedMysqlClientExe = await ENV.findMysqlClientOnDisk();
+    return cachedMysqlClientExe;
+  }
   const mysqldExe = await resolveMysqldExe();
   if (mysqldExe) {
     for (const name of CLIENT_EXE_NAMES) {
@@ -95,10 +103,27 @@ export async function runMysql(sql, { user, password, database, host = '127.0.0.
  * port instead could resolve credentials against a different server.
  */
 export async function resolveRootCredential({ host = '127.0.0.1', port = MYSQL_PORT } = {}) {
+  // Our own stack gives root a random password and keeps it in a file
+  // (env/own.mjs). It is tried after the env var, so a user can still
+  // override it, and before the two guesses, which it replaces there.
+  // Laragon stores none and this is null.
+  // Only offered for the server it belongs to: `port` is where this call is
+  // about to log in, and the environment answers null unless its own
+  // database is the one listening there.
+  const local = host === '127.0.0.1' || host === 'localhost';
+  const stored = local ? await ENV.storedRootPassword({ port }) : null;
+  // On our stack, no stored password means OUR database is not the one on
+  // that port. Whatever is there (a Laragon MySQL, typically, empty root
+  // password) is not ours to log in to: the guesses below would succeed on
+  // it, and destroy would drop a same-named database on the wrong server
+  // (review, 2026-12-10). The env var stays an explicit override.
+  const override = (process.env.AGENTPRESS_MYSQL_ROOT_PASSWORD ?? process.env.KATALYST_MYSQL_ROOT_PASSWORD) !== undefined;
+  if (ENV.name === 'own' && local && !stored && !override) return null;
   const candidates = [
     (process.env.AGENTPRESS_MYSQL_ROOT_PASSWORD ?? process.env.KATALYST_MYSQL_ROOT_PASSWORD) !== undefined
       ? { password: process.env.AGENTPRESS_MYSQL_ROOT_PASSWORD ?? process.env.KATALYST_MYSQL_ROOT_PASSWORD, source: 'AGENTPRESS_MYSQL_ROOT_PASSWORD env var' }
       : null,
+    stored ? { password: stored, source: `the ${ENV.label}'s stored root password` } : null,
     { password: '', source: 'empty password' },
     { password: 'root', source: 'password "root"' },
   ].filter(Boolean);

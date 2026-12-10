@@ -1,6 +1,11 @@
 #!/usr/bin/env node
-import { create } from './src/engine.js';
 import { envOn, red, BAD } from './src/ansi.mjs';
+import { applyEnvFlag } from './src/env/flag.mjs';
+
+// Before the engine is imported: the environment is fixed when it loads, so
+// --env= has to be in place first (see src/env/flag.mjs).
+applyEnvFlag(process.argv.slice(2));
+const { create } = await import('./src/engine.js');
 
 create().then(
   // Respect process.exitCode — failure paths set it to 1, and a hard

@@ -76,6 +76,12 @@ export function laragonEnvironment() {
     apacheVhostDir: join(root, 'etc', 'apache2', 'sites-enabled'),
     sslCert: join(root, 'etc', 'ssl', 'laragon.crt'),
     sslKey: join(root, 'etc', 'ssl', 'laragon.key'),
+    /** The file a client must trust to accept sslCert. Laragon's certificate signs itself, so it is the same file. */
+    caCert: join(root, 'etc', 'ssl', 'laragon.crt'),
+    /** Only our own stack has a layout (see ./own.mjs). */
+    layout: null,
+    /** False: the client is taken from the folder of whichever MySQL is actually running (see resolveMysqlClientExe). Several versions can be installed and only one is up. */
+    clientFromDisk: false,
     /** Empty, on PATH when Laragon's "Add to Path" was applied, no elevation needed: the WP-CLI phar and wp.bat go here. */
     toolsBin: join(root, 'usr', 'bin'),
     quickAppConf: join(root, 'usr', 'sites.conf'),
@@ -91,6 +97,32 @@ export function laragonEnvironment() {
     /** Is it running? For Laragon that is its own app, not Apache: Apache can be up without it and down with it. */
     managerRunning() {
       return processRunning('laragon');
+    },
+
+    /**
+     * False: Laragon's Apache is Laragon's to restart, from its own window.
+     * This tool never does it (see "Never spawn a competing Apache"), so
+     * where a restart is needed the user is asked for a Stop All → Start All.
+     */
+    restartsItself: false,
+
+    /**
+     * How the user starts Apache and the database, as words to put after
+     * "To fix:" or a dash. `cli` is the command that runs this tool, which
+     * only our own stack's advice needs.
+     */
+    startAdvice(_cli) {
+      return 'click Start All in Laragon';
+    },
+
+    /**
+     * Have the running Apache read its config again and wait for it. Laragon
+     * has no way to do that which can be trusted (`reload` returns before
+     * anything has happened, and has left Apache on a stale config), so this
+     * says no and the caller asks the user for the restart.
+     */
+    async applyVhosts() {
+      return { ok: false, reason: 'Laragon restarts its own Apache: Stop All → Start All in its window.' };
     },
 
     /**
@@ -142,6 +174,30 @@ export function laragonEnvironment() {
         if (await exists(exe)) return exe;
       }
       throw new Error(`No php.exe found under ${phpBase}`);
+    },
+
+    /**
+     * A root password this environment keeps on disk. Laragon keeps none:
+     * its root is empty unless the user set one, and then only they know it.
+     */
+    async storedRootPassword(_where) {
+      return null;
+    },
+
+    /**
+     * Put a site's name on the HTTPS certificate now. Laragon cannot: it
+     * writes site names into its certificate only when IT restarts, which is
+     * why the scaffold offers a Stop All → Start All instead. So this does
+     * nothing and says so (`changed: false`), and the caller's existing
+     * check of what the certificate covers decides the rest.
+     */
+    async coverHostname() {
+      return { ok: true, changed: false };
+    },
+
+    /** Laragon drops a gone site's name itself on its next restart. */
+    async uncoverHostname() {
+      return { ok: true, changed: false };
     },
 
     /**

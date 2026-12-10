@@ -1,12 +1,18 @@
 import { mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { rmSync } from 'node:fs';
+import { realpathSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { banner, bold, cyan, dim, green, pink, red, yellow, BAD, INFO, OK, STEP, WARN } from './ansi.mjs';
 import { runDoctor } from './doctor.mjs';
-import { AGENTPRESS_HOME, HOSTS_PATH, REGISTRY_PATH, SCAFFOLD_LOCK_PATH } from './paths.mjs';
-import { ENV } from './env/index.mjs';
+import { AGENTPRESS_HOME, CONFIG_PATH, HOSTS_PATH, REGISTRY_PATH, SCAFFOLD_LOCK_PATH } from './paths.mjs';
+import { ENV, ENV_CHOICE, sitesRootProblem } from './env/index.mjs';
+import { laragonEnvironment } from './env/laragon.mjs';
+import { setupEnvironmentStep } from './env/setup-choice.mjs';
+import { stackLayout } from './stack/layout.mjs';
+import { stackInstalledSync } from './stack/install.mjs';
+import { spawn } from 'node:child_process';
+import { siteEnvironmentProblem } from './env/site.mjs';
 import { findCollisions, validateSiteName } from './names.mjs';
 import {
   findVhostForProject,
@@ -30,13 +36,14 @@ import { generatePassword } from './secrets.mjs';
 import { copyTemplates, mergePackageJson } from './templates.mjs';
 import { formatEnvironmentsTable, forgetEnvironment, listEnvironments, recordEnvironment } from './registry.mjs';
 import { applyLicenses, installAgentConnector, installPlugins, installPremiumPlugins, patchOxygenHtmlToPage, premiumPluginAvailability, syncPremiumPluginsFromGitHub, updateAllPlugins } from './plugins.mjs';
-import { loadConfig, saveConfig } from './config.mjs';
+import { loadConfig, saveConfig, updateConfig } from './config.mjs';
 import { AGENT_LABELS, detectAgents } from './agents.mjs';
 import { mintAppPassword, readWiredHostnames, verifyMcpEndpoint, MCP_CONFIGURERS } from './mcp.mjs';
 import { mintAdminLoginUrl } from './admin-login.mjs';
 import { destroySite, destroyTargetProblems } from './destroy.mjs';
 import { registerQuickApp } from './quickapp.mjs';
 import { pullCommand, pushCommand, runPushLike } from './push.mjs';
+import { stackCommand } from './stack-command.mjs';
 import { certCoversHostname, ensureHostsEntry, fetchViaLoopback, flushDnsCache, installWildcardConf, sslCertPresent, wildcardActive, wildcardConfInstalled, WILDCARD_CONF_PATH } from './wildcard.mjs';
 import { randomBytes } from 'node:crypto';
 
@@ -241,7 +248,10 @@ function resumeCommandLine(name, extraPlugins = [], premiumSelection = null) {
   const premiumFlag = Array.isArray(premiumSelection)
     ? ` --premium=${premiumSelection.length ? premiumSelection.join(',') : 'none'}`
     : '';
-  return `${CLI} resume ${name}${pluginsFlag}${premiumFlag}`;
+  // A scaffold started with --env= has to be resumed with it, or resume runs
+  // on the saved environment and refuses its own site.
+  const envFlag = ENV_CHOICE.source === '--env' ? ` --env=${ENV.name}` : '';
+  return `${CLI} resume ${name}${pluginsFlag}${premiumFlag}${envFlag}`;
 }
 
 /** The one-liner every interrupted-scaffold failure path must end with — resume exists precisely for these states, but nobody finds it in the README mid-failure. */
@@ -269,13 +279,14 @@ async function readPendingSelection(projectDir) {
   try {
     text = await readFile(path, 'utf8');
   } catch {
-    return { plugins: null, premium: null }; // never parked, or already cleaned up
+    return { plugins: null, premium: null, environment: null }; // never parked, or already cleaned up
   }
   try {
     const raw = JSON.parse(text);
     return {
       plugins: Array.isArray(raw.plugins) ? raw.plugins.filter((s) => typeof s === 'string') : null,
       premium: Array.isArray(raw.premium) ? raw.premium.filter((s) => typeof s === 'string') : null,
+      environment: typeof raw.environment === 'string' ? raw.environment : null,
     };
   } catch (err) {
     // A file that EXISTS but cannot be parsed is not the same as "nothing was
@@ -388,7 +399,7 @@ async function confirmScaffold(name, hostname, rl) {
     bail(`${red(BAD)} Not scaffolding: confirm with --yes when running non-interactively.`);
     return false;
   }
-  const answer = await rl.question(`? Scaffold a new WordPress site "${pink(name)}" at http://${hostname}? [y/N]: `);
+  const answer = await rl.question(`? Scaffold a new WordPress site "${pink(name)}" at ${hostname}? [y/N]: `);
   if (!/^y(es)?$/i.test(answer.trim())) {
     console.log('Cancelled.');
     return false;
@@ -439,6 +450,63 @@ async function offerInstantMode(rl) {
       `  ${dim(`then one restart activates instant mode${sslCertPresent() ? ' AND makes the new site\'s https valid' : ''}.`)}\n`,
   );
   return 'deferred';
+}
+
+/**
+ * The same enable, for a stack that restarts itself: no question, and no
+ * waiting on the user. Returns null once the wildcard is proven to serve,
+ * else the reason in words.
+ *
+ * Nothing is deferred here. The deferral above exists because ONE Laragon
+ * restart has to deliver the vhost and the certificate together. Our stack
+ * puts a site's name on its certificate separately, later, in about two
+ * seconds (ENV.coverHostname).
+ */
+async function enableWildcardOurselves() {
+  try {
+    // Every time, not only when the file is missing. It writes only when
+    // the text differs, and a file that is THERE can be the reason the proof
+    // failed: made for another sites folder (AGENTPRESS_SITES_ROOT changed),
+    // it sends Apache to the old one for good, however often it restarts.
+    await installWildcardConf();
+  } catch (err) {
+    return `The wildcard vhost could not be written: ${err.message}`;
+  }
+  const applied = await ENV.applyVhosts();
+  if (!applied.ok) return `Apache did not take the new config: ${applied.reason}`;
+  // Proven by serving a token, like every other "is it active" in this file.
+  // A few tries: the new Apache child answers a moment after it appears.
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (await wildcardActive()) return null;
+    await sleep(600);
+  }
+  return `Apache restarted, and ${WILDCARD_CONF_PATH} is still not what answers for a new site.`;
+}
+
+/**
+ * What to say when our own stack is not there or not up, or null: when it is
+ * ready, and when the environment is Laragon, whose gates have their own
+ * words. Until this existed a stopped stack answered "Laragon is not
+ * running. Start it and try again", on a PC that may have no Laragon at all.
+ */
+function ownStackNotReady(state) {
+  if (!ENV.restartsItself) return null;
+  if (!state.laragonInstalled) {
+    return `${red(BAD)} The ${ENV.label} is not installed. Run \`${CLI} stack install\`, then \`${CLI} stack start\`, and try again.`;
+  }
+  if (!state.laragonRunning) {
+    return (
+      `${red(BAD)} The ${ENV.label} is not running. Run \`${CLI} stack start\` and try again.\n` +
+      `  ${dim('(If another program holds its ports, that command names it.)')}`
+    );
+  }
+  // "Running" is our httpd.exe and our MariaDB on its port. Apache can be
+  // that and not answer on port 80 (starting, or stuck), and the next gate
+  // would then say "Start it in Laragon (Start All)".
+  if (!state.apacheUp) {
+    return `${red(BAD)} The ${ENV.label}'s Apache is running and does not answer on port 80. Run \`${CLI} stack stop\`, then \`${CLI} stack start\`, and try again.`;
+  }
+  return null;
 }
 
 /**
@@ -645,7 +713,21 @@ async function protectProjectSecrets({ name, projectDir }) {
       'Require all denied\n',
     'utf8',
   );
-  if (await projectRootServed({ name, projectDir })) {
+  const served = await projectRootServed({ name, projectDir });
+  if (served && ENV.restartsItself) {
+    // Our own stack: the Apache config is this tool's (src/stack/config.mjs),
+    // it listens on 127.0.0.1 only, and there is no Laragon config to edit.
+    // Reaching this means that config is wrong, so the advice is to say so.
+    console.log(
+      `\n${yellow(WARN)} SECURITY: ${projectDir} is being served over HTTP\n` +
+        `  (http://127.0.0.1/${name}/ returned a file from it. That folder holds .env and .mcp.json,\n` +
+        "  with this site's DB, admin and agent passwords). The stack's Apache answers only on\n" +
+        '  this PC, but it should never serve that folder: this is a fault in the Apache config\n' +
+        `  this tool writes. Run \`${CLI} doctor\`, and report it with what doctor prints.\n`,
+    );
+    return false;
+  }
+  if (served) {
     console.log(
       `\n${yellow(WARN)} SECURITY: ${projectDir} is being served over HTTP\n` +
         `  (http://127.0.0.1/${name}/ returned a file from it. That folder holds .env and .mcp.json,\n` +
@@ -672,7 +754,9 @@ async function ensureHostsEntryWithGuidance(hostname) {
         `  The install will still complete, but the browser/MCP need this line in\n` +
         `  ${join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts')}:\n` +
         `    127.0.0.1\t${hostname}\n` +
-        '  Add it by hand (as admin), or click Reload in Laragon once — it syncs hosts too.',
+        (ENV.restartsItself
+          ? '  Add it by hand (as admin).'
+          : '  Add it by hand (as admin), or click Reload in Laragon once — it syncs hosts too.'),
     );
   }
   return result.ok;
@@ -690,7 +774,7 @@ async function reportApacheStillDown(name, hostname, extraPlugins = [], premiumS
   const test = await testApacheConfig();
   bail(
     `${red(BAD)} Apache is still down.${test.ok === false ? `\n  Config test failed:\n  ${test.output}` : ''}\n` +
-      `  Start it in Laragon (Start All), then check http://${hostname} — the folder,\n` +
+      `  To start it, ${ENV.startAdvice(CLI)}. Then check http://${hostname} — the folder,\n` +
       '  vhost, and hosts entry this run already produced are left in place.\n' +
       `  ${dim('(A blank page is normal at this stage — WordPress is not installed yet.)')}` +
       resumeHint(name, extraPlugins, premiumSelection),
@@ -746,7 +830,10 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
       } else {
         const hasVhost = Boolean(await findVhostForProject(projectDir));
         console.log(
-          hasVhost
+          // Our stack has no vhost per site (the wildcard serves them all), so
+          // "no vhost yet" is every site there, and Laragon's Reload is not a
+          // thing to do: resume puts the wildcard in place itself.
+          hasVhost || ENV.restartsItself
             ? `\n  This looks like an interrupted scaffold — try: ${pink(`${CLI} resume ${name}`)}`
             : `\n  This looks like an interrupted scaffold with no vhost yet — open Laragon, click\n  Reload, wait for it to settle, then run: ${pink(`${CLI} resume ${name}`)}`,
         );
@@ -780,6 +867,11 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
   }
 
   const state = await preflight();
+  const ownProblem = ownStackNotReady(state);
+  if (ownProblem) {
+    bail(ownProblem);
+    return;
+  }
   if (!state.laragonInstalled) {
     bail(
       `${red(BAD)} No laragon.exe found under the resolved Laragon root. If Laragon is installed somewhere\n` +
@@ -816,6 +908,17 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
   // is PROVEN by a live probe (conf-on-disk ≠ conf-in-Apache until the
   // one-time restart happened).
   let instant = wildcardConfInstalled() && (await wildcardActive());
+  // Our own stack has no other way to serve a site (nothing writes a vhost
+  // per folder) and it restarts its own Apache, so there is nothing to ask.
+  // The first real scaffold on it (operator, 2026-12-04) got Laragon's
+  // question instead, "Stop All → Start All in Laragon", with Laragon stopped.
+  //
+  // So on our stack this run IS an instant one, and none of the classic-flow
+  // lines below apply. The vhost itself is written after the confirmation
+  // (see `wildcardDue` further down): answering "no", or a piped run that
+  // stops for want of --yes, must not have restarted Apache first.
+  const wildcardDue = !instant && ENV.restartsItself;
+  if (wildcardDue) instant = true;
   // ONE readline interface for the whole interactive stretch — the offer, the
   // scaffold confirmation, and the premium picker. These were three
   // back-to-back interfaces, each cycling Windows stdin through
@@ -874,7 +977,7 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
     if (instant === true) {
       bail(
         `${red(BAD)} MySQL is not listening on :${MYSQL_PORT}, and this scaffold needs it to create the\n` +
-          '  database. Click Start All in Laragon and try again.\n' +
+          `  database. To start it, ${ENV.startAdvice(CLI)}, then try again.\n` +
           `  ${dim(`(If you moved MySQL, set AGENTPRESS_MYSQL_PORT. \`${CLI} doctor\` shows what was resolved.)`)}`,
       );
       return;
@@ -891,6 +994,21 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
   premiumSelection = await choosePremiumPlugins({ flagValue: typeof flags.premium === 'string' ? flags.premium : undefined, yes, prompts });
   } finally {
     prompts?.close();
+  }
+
+  // Confirmed, and nothing exists yet: the last moment a failure here costs
+  // nothing but this message.
+  if (wildcardDue) {
+    console.log(`${cyan(STEP)} Setting up the vhost that serves every site (once per install) …`);
+    const reason = await enableWildcardOurselves();
+    if (reason) {
+      bail(
+        `${red(BAD)} The ${ENV.label} is not serving sites yet, so nothing was created.\n` +
+          `  ${reason}\n` +
+          `  Run \`${CLI} stack stop\`, then \`${CLI} stack start\`, and try again.`,
+      );
+      return;
+    }
   }
 
   const release = await acquireScaffoldLock();
@@ -914,7 +1032,7 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
     // rather than defaulting to "every available premium zip".
     await writeFile(
       join(projectDir, PENDING_SELECTION_FILE),
-      `${JSON.stringify({ plugins: extraPlugins, premium: premiumSelection }, null, 2)}\n`,
+      `${JSON.stringify({ plugins: extraPlugins, premium: premiumSelection, environment: ENV.name }, null, 2)}\n`,
       'utf8',
       // Non-fatal, but NOT silent: without this file a later bare `resume` falls
       // back to installing every available premium plugin, so the user needs to
@@ -944,7 +1062,7 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
       }
     }
     if (instant) {
-      console.log(`${cyan(STEP)} Instant mode: no Laragon reload needed.`);
+      console.log(`${cyan(STEP)} Instant mode: no ${ENV.restartsItself ? 'restart' : 'Laragon reload'} needed.`);
       // Kept, not discarded: every proof after this point uses loopback with an
       // explicit Host header, so a refused hosts write cannot fail any of them and
       // the panel would otherwise end in a green tick over URLs that resolve nowhere.
@@ -960,12 +1078,23 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
         );
         return;
       }
+      // Our own stack signs its certificate itself, so this site's name can go
+      // on it NOW and https is valid in a browser from the first minute. On
+      // Laragon this does nothing (Laragon only does that on its own restart)
+      // and the checks below decide exactly as they did before it existed.
+      const covered = await ENV.coverHostname(hostname);
+      if (!covered.ok) {
+        scaffoldWarnings.push(`This site's name could not be put on the HTTPS certificate:\n    ${covered.reason}`);
+      }
       let scheme = (await httpsServesSite(hostname, projectDir)) ? 'https' : 'http';
       // The folder exists as of moments ago, which is what makes the offered
       // restart able to produce a certificate covering this site — see
       // offerHttpsForNewSite. Interactive runs only; --yes and pipes keep
       // http plus the summary warning.
-      if (scheme === 'http' && !yes && process.stdin.isTTY && sslCertPresent() && !(await certCoversHostname(hostname))) {
+      // Laragon only: the offer is a Stop All → Start All in ITS window. Our
+      // stack was just asked to put the name on the certificate itself
+      // (above), and when that failed the reason is already in the warnings.
+      if (scheme === 'http' && !ENV.restartsItself && !yes && process.stdin.isTTY && sslCertPresent() && !(await certCoversHostname(hostname))) {
         if (await offerHttpsForNewSite(hostname, projectDir)) {
           scheme = (await httpsServesSite(hostname, projectDir)) ? 'https' : 'http';
         }
@@ -980,7 +1109,13 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
       // case: the running Apache predates the wildcard conf's https half; same remedy,
       // different mechanism. Only when the cert EXISTS: with no cert, http is the only
       // option and there is nothing to act on, so mentioning it would be noise.
-      if (scheme === 'http' && sslCertPresent()) {
+      if (scheme === 'http' && ENV.restartsItself) {
+        scaffoldWarnings.push(
+          `https://${hostname} is not being served yet, so every link below uses http, which works\n` +
+            `    right now. \`${CLI} stack stop\`, then \`${CLI} stack start\`, makes Apache read its\n` +
+            '    certificate again.',
+        );
+      } else if (scheme === 'http' && sslCertPresent()) {
         scaffoldWarnings.push(
           (await certCoversHostname(hostname))
             ? 'https is available on this machine but not being served yet — in Laragon do a\n' +
@@ -1118,7 +1253,7 @@ async function scaffoldSite(name, { flags = {}, yes = false } = {}) {
  */
 async function finishInstall({ name, hostname, projectDir, extraPlugins = [], premiumSelection, scheme = 'http', warnings = [] }) {
   if (!(await mysqlUp())) {
-    throw new Error(`MySQL is not listening on :${MYSQL_PORT} — start it in Laragon, then retry.`);
+    throw new Error(`MySQL is not listening on :${MYSQL_PORT} — ${ENV.startAdvice(CLI)}, then retry.`);
   }
   const cred = await resolveRootCredential();
   if (!cred) {
@@ -1157,6 +1292,9 @@ async function finishInstall({ name, hostname, projectDir, extraPlugins = [], pr
       `DB_HOST=${db.dbHost}`,
       `SITE_HOST=${hostname}`,
       `SITE_SCHEME=${scheme}`,
+      // Which environment made this site. See src/env/site.mjs: commands
+      // refuse to run it on the other one.
+      `SITE_ENV=${ENV.name}`,
       `WP_ADMIN_USER=${adminUser}`,
       `WP_ADMIN_PASSWORD=${adminPassword}`,
       `WP_ADMIN_EMAIL=${adminEmail}`,
@@ -1404,6 +1542,7 @@ async function finishExtras({ name, hostname, projectDir, extraPlugins = [], pre
     dir: projectDir,
     hostname,
     port: null,
+    environment: ENV.name,
     agents: configuredAgents,
     // Recorded so `list` can answer "which of my sites are behind?" without opening
     // each site's sandbox.config.json. recordEnvironment shallow-merges, so adding a
@@ -1477,6 +1616,31 @@ async function finishExtras({ name, hostname, projectDir, extraPlugins = [], pre
  *     to be a dead end (resume claimed "fully set up", scaffold collided).
  * sandbox.config.json present = genuinely complete; point at `update`.
  */
+/**
+ * True (and the refusal printed) when a site was made on the other
+ * environment. See src/env/site.mjs for why this refuses instead of
+ * following the site.
+ */
+async function refuseOtherEnvironment(dotenv, dir, recorded = undefined) {
+  if (recorded === undefined) {
+    const entry = (await listEnvironments().catch(() => [])).find((e) => resolve(String(e.dir || '')).toLowerCase() === resolve(dir).toLowerCase());
+    recorded = entry?.environment ?? null;
+  }
+  const problem = siteEnvironmentProblem(dotenv, ENV.name, recorded);
+  if (problem) {
+    bail(`${red(BAD)} ${problem}`);
+    return true;
+  }
+  // Right environment, and its database must be the one on the port. Our
+  // stack stopped with Laragon running means 127.0.0.1:3306 is Laragon's,
+  // and a command that goes on reaches it (review, 2026-12-10).
+  if (ENV.name === 'own' && !(await ENV.managerRunning())) {
+    bail(`${red(BAD)} The ${ENV.label} is not running, so its database is not the one on port ${MYSQL_PORT}. Run \`${CLI} stack start\` and try again.`);
+    return true;
+  }
+  return false;
+}
+
 async function resumeCommand(name, { flags = {} } = {}) {
   // Resolved before the plugin flags below, because readPendingSelection needs
   // the project directory to find the interrupted scaffold's parked choices.
@@ -1519,8 +1683,17 @@ async function resumeCommand(name, { flags = {} } = {}) {
     console.log(`"${name}" is fully set up — nothing to resume. (Use \`update\` from its directory to refresh tooling files.)`);
     return;
   }
+  const dotenv = hasEnv ? parseEnvFile(await readFile(join(projectDir, '.env'), 'utf8')) : {};
+  // Before .env exists the pending file is the only record of which
+  // environment started this scaffold.
+  if (await refuseOtherEnvironment(dotenv, projectDir, pending.environment ?? undefined)) return;
 
   const state = await preflight();
+  const ownProblem = ownStackNotReady(state);
+  if (ownProblem) {
+    bail(ownProblem);
+    return;
+  }
   if (!state.laragonInstalled) {
     bail(
       `${red(BAD)} No laragon.exe found under the resolved Laragon root. If Laragon is installed somewhere\n` +
@@ -1545,7 +1718,23 @@ async function resumeCommand(name, { flags = {} } = {}) {
     return;
   }
 
-  const instant = wildcardConfInstalled() && (await wildcardActive());
+  let instant = wildcardConfInstalled() && (await wildcardActive());
+  // Our own stack: the wildcard is the only thing that serves a site, and it
+  // is gone after a `stack remove` that kept the sites folder. Put it back
+  // here, or this would fall through to "click Reload in Laragon" below.
+  if (!instant && ENV.restartsItself) {
+    console.log(`${cyan(STEP)} Setting up the vhost that serves every site …`);
+    const reason = await enableWildcardOurselves();
+    if (reason) {
+      bail(
+        `${red(BAD)} The ${ENV.label} is not serving sites yet, so nothing was resumed.\n` +
+          `  ${reason}\n` +
+          `  Run \`${CLI} stack stop\`, then \`${CLI} stack start\`, and retry this same resume command.`,
+      );
+      return;
+    }
+    instant = true;
+  }
   const vhost = await findVhostForProject(projectDir);
   if (!vhost && !instant) {
     // The folder exists (checked above) but Laragon hasn't generated its
@@ -1595,6 +1784,13 @@ async function resumeCommand(name, { flags = {} } = {}) {
     }
   }
   console.log(`${green(OK)} http://${hostname} is live and serving from public\\`);
+
+  // The same step the scaffold takes just before its own https check: a
+  // scaffold cut off before it leaves a site whose name is not on our own
+  // stack's certificate, and resume is how that site gets finished. Nothing
+  // on Laragon. A failure is said and not fatal: the site still works on http.
+  const covered = await ENV.coverHostname(hostname);
+  if (!covered.ok) console.log(`${yellow(WARN)} This site's name could not be put on the HTTPS certificate:\n  ${covered.reason}`);
 
   // Same token proof as the scaffold path — an existing SITE_SCHEME still wins,
   // since that site already decided and resume must not silently change it.
@@ -1717,6 +1913,7 @@ async function rewireCommand() {
     bail(notASiteDirMessage('rewire', cwd));
     return;
   }
+  if (await refuseOtherEnvironment(env, cwd)) return;
   // Same gate `update` and `destroy` enforce. Without it, rewire would run in
   // any folder holding a .env and a public\ — minting a credential and pointing
   // every agent CLI at whatever that folder's SITE_HOST claimed. It failed
@@ -1858,6 +2055,7 @@ async function updateProject({ yes, dir = process.cwd(), announce = true }) {
     bail(notASiteDirMessage('update', cwd));
     return false;
   }
+  if (await refuseOtherEnvironment(parseEnvFile(envContent), cwd)) return false;
   // An OLDER CLI silently downgraded a site's tooling and reported success, which
   // is the one direction of this command nobody expects. sandbox.config.json is
   // never overwritten by copyTemplates, so its recorded version survives to be
@@ -2052,7 +2250,7 @@ async function destroyCommand({ yes }) {
   }
   const registered = (await listEnvironments().catch(() => [])).find((e) => resolve(String(e.dir || '')).toLowerCase() === resolve(cwd).toLowerCase());
   const registeredHostname = registered?.hostname || null;
-  const targetProblems = destroyTargetProblems({ projectDir: cwd, env: destroyEnv, registeredHostname });
+  const targetProblems = destroyTargetProblems({ projectDir: cwd, env: destroyEnv, registeredHostname, registeredEnvironment: registered?.environment ?? null, currentEnv: ENV.name });
   if (targetProblems.length) {
     bail(
       `${red(BAD)} Refusing to destroy ${cwd}: its .env does not describe this folder.\n` +
@@ -2062,13 +2260,19 @@ async function destroyCommand({ yes }) {
     );
     return;
   }
+  // Only the running check is left to do here (the environment itself was
+  // one of the problems above): before MCP clean-up, the app password and
+  // the database, our database must be the one on the port.
+  if (await refuseOtherEnvironment(destroyEnv, cwd, registered?.environment ?? null)) return;
   console.log(
     `${bold(`This permanently removes ${cwd}`)}:\n` +
       (destroyEnv.DB_NAME ? `  ${dim(`database ${destroyEnv.DB_NAME}${destroyEnv.SITE_HOST ? `, address ${destroyEnv.SITE_HOST}` : ''}`)}\n` : '') +
       '  - the database and its dedicated user\n' +
       '  - the WordPress application password this tool minted\n' +
       '  - MCP registrations for any agents this site configured\n' +
-      '  - the vhost conf, the hosts entry this tool added, and this project directory\n' +
+      (ENV.restartsItself
+        ? "  - its name on the stack's HTTPS certificate, the hosts entry this tool added, and this folder\n"
+        : '  - the vhost conf, the hosts entry this tool added, and this project directory\n') +
       `  ${dim('Removing the hosts entry needs a Windows permission prompt, like adding it did.')}\n` +
       `  ${dim('Declining it is fine — the leftover line is printed at the end instead.')}\n` +
       `${bold('This cannot be undone.')}`,
@@ -2093,7 +2297,7 @@ async function destroyCommand({ yes }) {
   // that had already gone.
   let result;
   try {
-    result = await destroySite({ projectDir: cwd, registeredHostname, onStep: (msg) => console.log(`  … ${msg}`) });
+    result = await destroySite({ projectDir: cwd, registeredHostname, registeredEnvironment: registered?.environment ?? null, onStep: (msg) => console.log(`  … ${msg}`) });
   } catch (err) {
     // EBUSY/EPERM on the project directory has one overwhelmingly common cause, and
     // the generic message did not name it: Windows holds a handle on every process's
@@ -2244,6 +2448,7 @@ async function pushOrPullCommand(args) {
     bail(notASiteDirMessage(args.command, cwd));
     return;
   }
+  if (await refuseOtherEnvironment(env, cwd)) return;
   const site = { cwd, env, publicDir: join(cwd, 'public'), cli: CLI };
   const options = {
     yes: args.yes,
@@ -2417,10 +2622,186 @@ async function setupPreferences() {
  * any time — it's how you verify after the restart, too. Also runs the
  * preferences wizard (premium plugins + license key).
  */
-async function setupCommand() {
+/**
+ * This CLI again, as a child, with the tool's own environment switch taken
+ * out so config.json decides. Resolves to its exit code. ENV is fixed when
+ * this process loaded, so a choice made here can only take effect in a new
+ * one. Node itself is spawned, not a shim, so shell:false is safe here.
+ */
+function runSelf(argv, { keepEnv = false } = {}) {
+  if (keepEnv) {
+    // The choice was not saved (it came from AGENTPRESS_ENV), so the child
+    // must be handed it, or config.json would decide something else.
+    return runChild(argv, { ...process.env, AGENTPRESS_NO_BANNER: '1' });
+  }
+  // Matched without case: Windows keeps a variable's own spelling, and a
+  // spread copy of process.env is an ordinary object, so `Agentpress_Env`
+  // would survive a delete of AGENTPRESS_ENV and decide the child's choice.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^agentpress_env(_flag)?$/i.test(k)));
+  env.AGENTPRESS_NO_BANNER = '1';
+  return runChild(argv, env);
+}
+
+function runChild(argv, env) {
+  const entry = fileURLToPath(new URL('../index.js', import.meta.url));
+  return new Promise((done) => {
+    const child = spawn(process.execPath, [entry, ...argv], { stdio: 'inherit', env });
+    child.on('error', () => done(1));
+    child.on('exit', (code) => done(code ?? 1));
+  });
+}
+
+const DEFAULT_SITES_ROOT = 'C:\\Sites';
+
+/**
+ * Where our stack's sites go, asked once. `{}` when it is already decided
+ * (config.json or AGENTPRESS_SITES_ROOT), so a re-run of setup never asks
+ * again. Checked by the same rule env/index.mjs refuses at start-up, so a
+ * folder accepted here is never refused on the next command.
+ */
+async function askSitesRoot(rl) {
+  const config = await loadConfig();
+  if (String(process.env.AGENTPRESS_SITES_ROOT ?? '').trim()) return {};
+  if (typeof config.sitesRoot === 'string' && config.sitesRoot.trim()) return {};
+  const stackRoot = stackLayout().root;
+  // Both spellings, as env/index.mjs checks them: a junction outside the
+  // stack's folder can point into it.
+  const real = (p) => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
+  const problemWith = (p) => sitesRootProblem(p, stackRoot) ?? sitesRootProblem(real(p), real(stackRoot));
+  if (!rl) {
+    // The default can be refused too (AGENTPRESS_STACK_ROOT=C:\Sites), and
+    // saved anyway it would stop every later command at start-up.
+    const problem = problemWith(DEFAULT_SITES_ROOT);
+    if (problem) throw new Error(`${problem} Set AGENTPRESS_SITES_ROOT, or run setup in a terminal to pick a folder.`);
+    return { sitesRoot: DEFAULT_SITES_ROOT };
+  }
+  for (;;) {
+    const typed = (await rl.question(`? Where should your sites live? [${DEFAULT_SITES_ROOT}]: `)).trim().replace(/[\\/]+$/, '');
+    const sitesRoot = typed || DEFAULT_SITES_ROOT;
+    const problem = problemWith(sitesRoot);
+    if (!problem) return { sitesRoot };
+    console.log(`  ${yellow(WARN)} ${problem}`);
+  }
+}
+
+const ENV_LABEL = { laragon: 'Laragon', own: 'The AgentPress stack' };
+
+/**
+ * Phase 3: setup picks the environment. Returns true when it has dealt with
+ * the command (stopped, or handed it to a child run of setup), false when
+ * setup should carry on in this process with the ENV it already has.
+ * The rules are setupEnvironmentStep's, in src/env/setup-choice.mjs.
+ */
+async function settleEnvironment({ yes }) {
+  const config = await loadConfig();
+  let ownInstalled = false;
+  try {
+    ownInstalled = stackInstalledSync(stackLayout());
+  } catch {
+    // An unusable AGENTPRESS_STACK_ROOT: then there is no stack to find.
+  }
+  const laragonInstalled = laragonEnvironment().installed();
+  const step = setupEnvironmentStep({ choice: ENV_CHOICE, configEnvironment: config.environment, laragonInstalled, ownInstalled });
+  if (step.kind === 'go') return false;
+
+  const interactive = Boolean(process.stdin.isTTY) && !yes;
+  const rl = interactive ? createInterface({ input: process.stdin, output: process.stdout }) : null;
+  try {
+    let name = step.name;
+    if (step.kind === 'ask') {
+      if (!rl) {
+        console.log(`  ${dim(`(Laragon and the AgentPress stack are both installed. Using Laragon; run \`${CLI} setup --env=own\` to switch.)`)}\n`);
+        return false;
+      }
+      console.log(
+        `${bold('Laragon and the AgentPress stack are both installed.')} Which should run your sites?\n` +
+          `  ${pink('1')}  Laragon\n` +
+          `  ${pink('2')}  The AgentPress stack ${dim("(this tool's own Apache, PHP and MariaDB)")}\n` +
+          `  ${dim('Asked once. Both use ports 80, 443 and 3306, so only one runs at a time.')}`,
+      );
+      for (;;) {
+        const answer = (await rl.question('? Pick one [1]: ')).trim().toLowerCase();
+        if (answer === '' || answer === '1' || answer === 'laragon') name = 'laragon';
+        else if (answer === '2' || answer === 'own') name = 'own';
+        else continue;
+        break;
+      }
+    }
+    if (step.kind === 'install') {
+      console.log(
+        `${bold(laragonInstalled ? 'The AgentPress stack is not installed.' : 'No Laragon here, and the AgentPress stack is not installed.')}\n` +
+          `  The stack is this tool's own Apache, PHP and MariaDB: about 145 MB to download.\n`,
+      );
+      if (!yes) {
+        if (!rl) {
+          bail(`${red(BAD)} Not installing: confirm with --yes when running non-interactively${laragonInstalled ? '' : ', or install Laragon'}.`);
+          return true;
+        }
+        // Only a clear yes downloads; "no thanks" is not one.
+        let answer;
+        do answer = (await rl.question('? Download and install it now? [Y/n]: ')).trim().toLowerCase();
+        while (!['', 'y', 'yes', 'n', 'no'].includes(answer));
+        if (answer === 'n' || answer === 'no') {
+          console.log(`Nothing was changed. Run ${pink(`${CLI} setup`)} again when you are ready.`);
+          return true;
+        }
+      }
+      name = 'own';
+    }
+
+    // AGENTPRESS_ENV is for one shell and is never saved (setup-choice.mjs).
+    const save = ENV_CHOICE.source !== 'AGENTPRESS_ENV';
+    const patch = { environment: name };
+    try {
+      // Not asked when nothing is saved: the answer would be lost.
+      if (name === 'own' && save) Object.assign(patch, await askSitesRoot(rl));
+      rl?.close();
+      if (save) await updateConfig(patch);
+    } catch (err) {
+      bail(`${red(BAD)} ${err.message}`);
+      return true;
+    }
+    if (save) {
+      const other = name === 'own' ? 'laragon' : 'own';
+      console.log(`${green(OK)} ${ENV_LABEL[name]} will run your sites. ${dim(`(Saved in ${CONFIG_PATH}; switch with \`${CLI} setup --env=${other}\`.)`)}`);
+      if (patch.sitesRoot) console.log(`  ${dim(`→ sites go in ${patch.sitesRoot}`)}`);
+      console.log('');
+    }
+
+    if (step.kind === 'install') {
+      for (const argv of [['stack', 'install', '--yes'], ['stack', 'start']]) {
+        const code = await runSelf(argv, { keepEnv: !save });
+        if (code) {
+          bail(`${red(BAD)} \`${CLI} ${argv.join(' ')}\` did not finish (see above). Fix that, then run ${pink(`${CLI} setup`)} again.`);
+          return true;
+        }
+      }
+    }
+    // Carry on here only when this process already runs on what was saved.
+    const sameSites = !patch.sitesRoot || patch.sitesRoot.toLowerCase() === String(ENV.sitesRoot).toLowerCase();
+    if (name === ENV.name && sameSites) return false;
+    process.exitCode = await runSelf(['setup', ...(yes ? ['--yes'] : [])], { keepEnv: !save });
+    return true;
+  } finally {
+    rl?.close();
+  }
+}
+
+async function setupCommand({ yes = false } = {}) {
   // No banner here — create() prints it for every command; a second call
   // would double it on setup specifically.
+  if (await settleEnvironment({ yes })) return;
   const state = await preflight();
+  if (ENV.restartsItself) {
+    await setupOwnStack(state);
+    return;
+  }
   if (state.webServer === 'nginx') {
     bail(`${red(BAD)} Laragon is in Nginx mode — instant mode is Apache-only. Switch to Apache first.`);
     return;
@@ -2510,6 +2891,45 @@ async function setupCommand() {
   );
 }
 
+/**
+ * `setup` on our own stack. Until this existed it refused with "No laragon.exe
+ * found under the resolved Laragon root" (live, 2026-12-09), on a PC set to
+ * the stack. Same two halves as Laragon's, in the same order (the required
+ * one first, so abandoning a plugin question cannot cost it), but the
+ * wildcard vhost is enableWildcardOurselves: no restart to ask for, because
+ * this tool restarts its own Apache. Which environment runs is settled before
+ * this, by settleEnvironment.
+ */
+async function setupOwnStack(state) {
+  const problem = ownStackNotReady(state);
+  if (problem) {
+    bail(problem);
+    return;
+  }
+  console.log(
+    `${bold('Setup')} does two things, and only the first is required:\n` +
+      `  ${pink('1')}  a single wildcard vhost on the ${ENV.label}, so every new site is served the moment it exists\n` +
+      `  ${pink('2')}  optionally, registering your own licensed premium plugin zips (Oxygen and\n` +
+      '     friends). Skip it and everything still works — sites just get no premium\n' +
+      '     plugins unless you add zips later.\n',
+  );
+  console.log(`  … setting up the wildcard vhost and restarting the stack's Apache…`);
+  const reason = await enableWildcardOurselves();
+  if (reason) {
+    bail(`${red(BAD)} The ${ENV.label} is not serving sites yet.\n  ${reason}\n  ${dim(`(\`${CLI} doctor\` shows what is running.)`)}`);
+    return;
+  }
+  console.log(`${green(OK)} Instant mode is ACTIVE. Sites are served from ${ENV.sitesRoot}\\<name>\\public.`);
+  console.log(`  ${dim("(Browsers warn about https until Windows trusts the stack's own authority. Not set up yet.)")}\n`);
+  await setupPreferences();
+  console.log(
+    '\n  Setup is done — you never need to run it again on this machine (unless you\n' +
+      '  want to add plugin zips or change the license key).\n' +
+      `\n  ${dim('Next: create your first site with')}  ${pink(`${CLI} my-site`)}\n` +
+      `  ${dim('All commands:')} ${pink(`${CLI} help`)}`,
+  );
+}
+
 async function registerQuickAppCommand() {
   const result = await registerQuickApp();
   if (!result.added) {
@@ -2538,7 +2958,7 @@ function printUsage() {
   console.log(
     [
       '',
-      `${bold('create-agentpress')} v${ENGINE_VERSION} — local WordPress + AI-agent dev environments on Laragon`,
+      `${bold('create-agentpress')} v${ENGINE_VERSION} — local WordPress + AI-agent dev environments, on Laragon or its own stack`,
       '',
       `${bold('Usage')}  ${CLI} ${pink('<command>')} ${dim('[flags]')}`,
       `       ${dim('installed globally? the short form works too:')} ${pink('agentpress <command>')}`,
@@ -2546,12 +2966,19 @@ function printUsage() {
       `${bold('First time here?')} Three commands, in this order: ${pink('doctor')} ${dim(STEP)} ${pink('setup')} ${dim(STEP)} ${pink('<name>')}`,
       '',
       bold('Commands'),
-      cmd('doctor', "Check this machine's Laragon/PHP/MySQL/Node state (changes nothing)"),
+      cmd('doctor', "Check this machine's web server, PHP, MySQL and Node (changes nothing)"),
       cmd('setup', 'Once per machine — see the note below'),
-      cmd('<name>', 'Scaffold a WordPress site at http://<name>.test (or your Laragon suffix)'),
+      cmd('<name>', 'Scaffold a WordPress site at <name>.test (or your Laragon suffix)'),
       cmd('resume <name>', 'Finish an interrupted scaffold'),
       cmd('list', 'List scaffolded sites'),
       cmd('register-quick-app', 'Add a Laragon Quick app entry for this tool'),
+      '',
+      bold('Without Laragon'),
+      cmd('stack install', "Download this tool's own Apache, PHP and MariaDB (about 145 MB)"),
+      cmd('stack start | stop', 'Run or stop them. They use the same ports as Laragon: stop that first'),
+      cmd('stack status', 'What is installed and running; stack update and stack remove too'),
+      `  ${dim('On a PC without Laragon, setup offers to install it. With both, setup asks once which to use;')}`,
+      `  ${dim('--env=laragon or --env=own on any command overrides that for one run.')}`,
       '',
       bold('Inside a scaffolded site'),
       cmd('update', "Refresh AgentPress's own tooling files"),
@@ -2570,8 +2997,9 @@ function printUsage() {
       cmd('/verify', 'In an agent: exercise both MCP servers and Oxygen end to end'),
       '',
       `${pink('setup')} does two things. It installs one wildcard vhost, so scaffolding a site never`,
-      'needs a Laragon reload; and it optionally registers your own licensed premium plugin',
-      'zips (Oxygen and friends). The premium half is skippable — everything works without it.',
+      'needs a Laragon reload or a restart by hand; and it optionally registers your own',
+      'licensed premium plugin zips (Oxygen and friends). The premium half is skippable —',
+      'everything works without it.',
       '',
       bold('Flags'),
       cmd('--yes, -y', 'Skip confirmation prompts'),
@@ -2587,7 +3015,10 @@ function printUsage() {
       `  ${dim('Values attach with =, not a space: --premium=none, never --premium none.')}`,
       '',
       bold('Environment'),
+      env('AGENTPRESS_ENV', 'laragon or own: which stack runs the sites (the same as --env=)'),
       env('AGENTPRESS_LARAGON_ROOT', "Laragon folder, when it can't be auto-detected"),
+      env('AGENTPRESS_SITES_ROOT', 'Own stack: where site folders go (default C:\\Sites)'),
+      env('AGENTPRESS_STACK_ROOT', 'Own stack: where its programs and databases live'),
       env('AGENTPRESS_MYSQL_ROOT_PASSWORD', 'MySQL root password, when root has one'),
       env('AGENTPRESS_MYSQL_PORT', 'MySQL port, when not 3306'),
       env('AGENTPRESS_PREMIUM_PLUGINS_REPO', 'Where your licensed premium plugin zips live'),
@@ -2599,7 +3030,7 @@ function printUsage() {
   );
 }
 
-const KNOWN_FLAGS = new Set(['plugins', 'premium', 'adopt', 'force-name', 'all', 'full', 'dry-run', 'force', 'draft', 'content', 'stories']);
+const KNOWN_FLAGS = new Set(['env', 'plugins', 'premium', 'adopt', 'force-name', 'all', 'full', 'dry-run', 'force', 'data', 'draft', 'content', 'stories']);
 
 /**
  * Is a boolean flag on? The same trap as environment variables (see `envOn` in
@@ -2628,7 +3059,7 @@ function flagOn(value) {
  * the printed resume hint and parked in .agentpress-pending.json, so a bare
  * `resume` replays it. Recommending a value must therefore be flag-specific.
  */
-const VALUE_FLAG_EXAMPLE = { premium: '--premium=none', plugins: '--plugins=wordpress-seo' };
+const VALUE_FLAG_EXAMPLE = { premium: '--premium=none', plugins: '--plugins=wordpress-seo', env: '--env=own' };
 
 /**
  * Flags that are meaningless without a value. `parseArgs` only splits on `=`, so
@@ -2640,12 +3071,21 @@ const VALUE_FLAG_EXAMPLE = { premium: '--premium=none', plugins: '--plugins=word
  * Refused now rather than guessed at, because guessing wrong here is expensive
  * either way (install what was declined, or decline what was wanted).
  */
-const VALUE_FLAGS = new Set(['plugins', 'premium']);
+// `env` too: `--env own` with a space would leave the flag unread and the
+// command would run on whichever environment config.json names.
+const VALUE_FLAGS = new Set(['plugins', 'premium', 'env']);
+
+/** What a value flag left unset does, said in the refusal so the user can see why it is not ignored. */
+const VALUE_FLAG_UNSET = {
+  premium: 'installs EVERY premium plugin on this machine when run with --yes',
+  plugins: 'installs no extra plugins at all',
+  env: 'runs on whichever environment setup chose, which may not be the one you meant',
+};
 /** Commands that act on the current directory and take no site name. */
 const CWD_COMMANDS = new Set(['update', 'rewire', 'destroy']);
 // `push` and `pull` act on the current folder too, but are NOT in CWD_COMMANDS:
 // that set refuses any further positional, and these take one (`push connect <line>`).
-const KNOWN_COMMANDS = new Set(['doctor', 'setup', 'list', 'resume', 'update', 'rewire', 'destroy', 'push', 'pull', 'register-quick-app', 'help', 'version']);
+const KNOWN_COMMANDS = new Set(['doctor', 'setup', 'list', 'resume', 'update', 'rewire', 'destroy', 'push', 'pull', 'stack', 'register-quick-app', 'help', 'version']);
 
 function editDistance(a, b) {
   const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
@@ -2724,12 +3164,17 @@ export function refuseInvocation(args) {
     return `${red(BAD)} Unrecognised argument ${args.stray.join(' ')}${hint} — refusing rather than ignoring it silently.`;
   }
 
+  // An empty --env= would read as "not set" and quietly run on the default.
+  if (typeof args.flags.env === 'string' && !args.flags.env.trim()) {
+    return `${red(BAD)} --env= needs a name, e.g. \`${VALUE_FLAG_EXAMPLE.env}\` or \`--env=laragon\`.`;
+  }
+
   for (const flag of Object.keys(args.flags)) {
     if (VALUE_FLAGS.has(flag) && args.flags[flag] === true) {
       const consequence =
         flag === 'premium'
           ? '\n  Left unset, a run with --yes installs EVERY premium plugin on this machine,\n  which is the opposite of --premium=none.'
-          : '\n  Left unset, no extra plugins are installed at all.';
+          : `\n  Left unset, it ${VALUE_FLAG_UNSET[flag]}.`;
       return (
         `${red(BAD)} --${flag} needs its value attached with =, e.g. \`${VALUE_FLAG_EXAMPLE[flag]}\`.` +
         `${consequence}\n  A value written after a space is not read as the flag's value.`
@@ -2746,8 +3191,8 @@ export function refuseInvocation(args) {
       if (meant) {
         return (
           `${red(BAD)} Unknown flag --${flag} — did you mean --${meant}?\n` +
-          `  Refused rather than ignored because --${meant} left unset is not neutral: with --yes it\n` +
-          `  ${meant === 'premium' ? 'installs EVERY premium plugin on this machine' : 'installs no extra plugins at all'}.`
+          `  Refused rather than ignored because --${meant} left unset is not neutral: it\n` +
+          `  ${VALUE_FLAG_UNSET[meant]}.`
         );
       }
     }
@@ -2851,13 +3296,33 @@ export async function create({ argv = process.argv.slice(2) } = {}) {
     return;
   }
 
+  // A misspelt environment name is refused before ANY command runs. ENV fell
+  // back to Laragon to have something to hand out (see env/index.mjs), and
+  // carrying on would scaffold into a web server nobody asked for.
+  if (ENV_CHOICE.problem) {
+    bail(`${red(BAD)} ${ENV_CHOICE.problem}`);
+    return;
+  }
+  // index.js turns --env= into AGENTPRESS_ENV before ENV is resolved. Anything
+  // that calls create() directly skips that, and would run on the environment
+  // config.json names while the user typed another.
+  if (typeof args.flags.env === 'string' && args.flags.env.trim().toLowerCase() !== ENV.name) {
+    bail(`${red(BAD)} --env=${args.flags.env} arrived after the environment was already chosen (${ENV.name}). Run it through index.js, or set AGENTPRESS_ENV.`);
+    return;
+  }
+
+  if (args.command === 'stack') {
+    await stackCommand(args.positional[1], { yes: args.yes, data: flagOn(args.flags.data), cli: CLI, extra: args.positional.slice(2), flags: Object.keys(args.flags).filter((f) => f !== 'env') });
+    return;
+  }
+
   if (args.command === 'doctor') {
     await runDoctor({ cli: CLI, version: ENGINE_VERSION });
     return;
   }
 
   if (args.command === 'setup') {
-    await setupCommand();
+    await setupCommand({ yes: args.yes });
     return;
   }
 

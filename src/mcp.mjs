@@ -19,7 +19,11 @@ const APP_PASSWORD_SHAPE = /^[A-Za-z0-9]{16,64}$/;
 // Both spellings are ours: pre-rename sites carry the old name, and destroy
 // used to try to remove it separately. One list means revocation covers both.
 export const APP_PASSWORD_NAMES = [APP_PASSWORD_NAME, 'katalyst-laragon'];
-const LARAGON_CRT = ENV.sslCert;
+// What Node must TRUST, which is not always what Apache serves: our own
+// stack's certificate is signed by a local authority (env/own.mjs), and
+// pointing Node at the served certificate instead would verify nothing.
+// For Laragon the two are the same self-signed file.
+const LARAGON_CRT = ENV.caCert;
 // Pinned versions, not @latest — these resolve at every agent session
 // start, so an upstream breaking release would instantly break MCP for
 // every EXISTING site on every machine with zero local change. Bump

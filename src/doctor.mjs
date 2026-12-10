@@ -13,7 +13,7 @@
 // loses 9 columns of alignment. `row()` is the only place that does either.
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { HOSTS_PATH, PREMIUM_PLUGINS_DIR } from './paths.mjs';
-import { ENV } from './env/index.mjs';
+import { ENV, ENV_CHOICE } from './env/index.mjs';
 import { WP_CLI_PHAR, compareVersionsDesc, phpVersion, resolvePhpExe, runPhpCode, spawnCapture, wpCliPresent } from './wp.mjs';
 import { apacheUp, inferHostnameSuffix, laragonRunning, mysqlUp, preflight, sslPortUp } from './laragon.mjs';
 import { MYSQL_PORT, resolveMysqlClientExe, resolveRootCredential } from './mysql.mjs';
@@ -25,6 +25,10 @@ import { sslCertPresent, wildcardActive, wildcardConfInstalled } from './wildcar
 import { HTACCESS_AUTH_MARKER } from './wordpress.mjs';
 import { bold, dim, envOn, green, mark, red, tint } from './ansi.mjs';
 import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { describeHolder, stackStatus } from './stack/index.mjs';
+import { databaseDaemons } from './stack/db.mjs';
+import { listenPortsOf } from './stack/proc.mjs';
 
 async function exists(p) {
   try {
@@ -158,50 +162,13 @@ async function latestPublishedVersion() {
   }
 }
 
-export async function runDoctor({ cli = 'node index.js', version = null } = {}) {
-  const lines = [];
-  const blockers = [];
-  // Pad the RAW label, then colour — the escapes in a coloured string count
-  // toward padEnd's width and would eat the column alignment.
-  // LABEL_WIDTH must stay >= the longest label ('Defender real-time protection',
-  // 29) or that one row's value column hangs to the right of every other row's,
-  // which is exactly the alignment this glyph table exists to provide.
-  const LABEL_WIDTH = 30;
-  const row = (label, value, status = 'info') =>
-    lines.push(`  ${mark(status)} ${label.padEnd(LABEL_WIDTH)}  ${tint(status, value)}`);
-  const blocked = (label, value, why) => {
-    row(label, value, 'bad');
-    blockers.push(why);
-  };
-
-  lines.push('Laragon / environment check\n');
-
-  // First row, because "am I running the current tool?" changes how you read every
-  // row below it. Information only — never a blocker, and silent about the network
-  // when it could not reach npm, since being offline is not a fault.
-  if (version) {
-    const latest = await latestPublishedVersion();
-    // compareVersionsDesc sorts descending, so < 0 means its first argument is the
-    // newer one. Three outcomes, kept distinct because "(current)" for a build that
-    // is actually AHEAD of npm would be a small lie told to whoever is most likely
-    // to be reading — someone running from a checkout.
-    const delta = latest ? compareVersionsDesc(latest, version) : null;
-    let value = `v${version}`;
-    let status = 'ok';
-    if (delta !== null && delta < 0) {
-      // The pinned form is not decoration: right after a release, npx can
-      // serve @latest from a stale cache — the exact moment people update.
-      value = `v${version} — v${latest} is available. Update with:  npm i -g create-agentpress@latest  (or run it immediately: npx create-agentpress@${latest})`;
-      status = 'warn';
-    } else if (delta !== null && delta > 0) {
-      value = `v${version} (ahead of npm, which has v${latest} — a local checkout or an unpublished build)`;
-      status = 'info';
-    } else if (delta === 0) {
-      value = `v${version} (current)`;
-    }
-    row('create-agentpress', value, status);
-  }
-
+/**
+ * The rows only Laragon has: its folder, its app, the web server it chose, and
+ * the ports, certificate and instant mode as Laragon serves them. Moved here
+ * unchanged from runDoctor when a second environment arrived; returns the
+ * preflight state the rest of the report reads `mysqlUp` from.
+ */
+async function laragonRows({ row, blocked, blockers }) {
   if (await exists(ENV.root)) {
     row('Laragon root', ENV.root, 'ok');
   } else {
@@ -300,6 +267,159 @@ export async function runDoctor({ cli = 'node index.js', version = null } = {}) 
     state.mysqlUp ? 'ok' : 'bad',
   );
   if (!state.mysqlUp) blockers.push('MySQL is not running');
+  return state;
+}
+
+/**
+ * The same part of the report for our own stack (src/stack/). Everything is
+ * judged by OUR programs, by the folder they run from, and never by a port
+ * answering: with Laragon running and our stack stopped, ports 80, 443 and
+ * 3306 all answer, and the first version of this report put a green tick
+ * beside each of them and "Apache (httpd.exe) — supported" above (live,
+ * 2026-12-09). A port another program holds is named, the way `stack start`
+ * names it, because that is the one thing standing between the user and a
+ * start.
+ *
+ * Returns `{ mysqlUp }`: is OUR database up, which is what the MySQL client
+ * rows further down need to know.
+ */
+async function ownStackRows({ row, blocked, cli }) {
+  const status = await stackStatus(ENV.layout, { sizes: false });
+  const installHint = `the AgentPress stack is not installed (\`${cli} stack install\`)`;
+  if (!status.installed) {
+    blocked('AgentPress stack', `not installed in ${ENV.root} — run \`${cli} stack install\``, installHint);
+    return { mysqlUp: false, installHint };
+  }
+  const v = status.versions;
+  row('AgentPress stack', `${ENV.root}  (PHP ${v.php}, MariaDB ${v.mariadb}, Apache ${v.apache})`, 'ok');
+  if (status.behind.length) {
+    row(
+      '  updates',
+      `${status.behind.map((b) => `${b.part} ${b.have} → ${b.want}`).join(', ')} — run \`${cli} stack update\``,
+      'warn',
+    );
+  }
+  if (status.running === null) {
+    blocked('Stack running', 'could not ask Windows which programs are running', 'could not tell whether the stack is running');
+    return { mysqlUp: false, installHint };
+  }
+  const { apache } = status.running;
+  // Our MariaDB running is not our MariaDB on THIS port: started under
+  // another AGENTPRESS_MYSQL_PORT, it is up somewhere else, and what answers
+  // here may be Laragon's MySQL. The first version ticked that port and went
+  // on to try root logins against it (review, 2026-12-09). Same test as
+  // ENV.managerRunning: the listener has to be one of our processes.
+  let database = status.running.database;
+  if (database) {
+    const ours = await databaseDaemons(ENV.layout);
+    const ports = ours && ours.length ? await listenPortsOf(ours.map((p) => p.pid)) : null;
+    database = Boolean(ports && ports.includes(Number(status.ports.mysql.port)));
+  }
+  if (apache && database) {
+    row('Stack running', 'Apache and MariaDB', 'ok');
+  } else {
+    const down = [!apache && 'Apache', !database && 'MariaDB'].filter(Boolean).join(' and ');
+    const dbElsewhere = !database && status.running.database;
+    blocked(
+      'Stack running',
+      dbElsewhere
+        ? `MariaDB is running, but not on port ${status.ports.mysql.port}. Set AGENTPRESS_MYSQL_PORT to the port it was started with, or run \`${cli} stack stop\`, then \`${cli} stack start\``
+        : `${down} not running — run \`${cli} stack start\``,
+      dbElsewhere ? `MariaDB is not on port ${status.ports.mysql.port}` : `the stack is not running (\`${cli} stack start\`)`,
+    );
+  }
+  const ports = [
+    ['TCP :' + status.ports.http.port + ' (web server)', status.ports.http, apache, true],
+    ['TCP :' + status.ports.https.port + ' (https)', status.ports.https, apache, false],
+    ['TCP :' + status.ports.mysql.port + ' (MariaDB)', status.ports.mysql, database, true],
+  ];
+  for (const [label, port, oursUp, required] of ports) {
+    if (oursUp) {
+      if (port.answering) row(label, 'listening', 'ok');
+      else if (required) blocked(label, `ours is running and does not answer — run \`${cli} stack stop\`, then \`${cli} stack start\``, `port ${port.port} does not answer`);
+      else row(label, `ours is running and does not answer, so https is off — run \`${cli} stack stop\`, then \`${cli} stack start\``, 'warn');
+    } else if (port.answering) {
+      // Not a second blocker: "the stack is not running" above already is
+      // one, and this row is the reason a start would be refused.
+      row(label, `held by ${await describeHolder(port.port)} — if that is Laragon, press Stop All in it before \`stack start\``, 'bad');
+    } else {
+      row(label, 'free', 'info');
+    }
+  }
+  // No claim about trust: nothing asks Windows to trust our authority yet,
+  // so a browser shows a warning that the certificate is fine for curl and
+  // for Node given the authority file.
+  row(
+    'SSL certificate',
+    existsSync(ENV.sslCert)
+      ? `made by the stack's own authority (${ENV.caCert}); browsers warn until Windows trusts it`
+      : `not made yet — \`${cli} stack start\` makes it`,
+    'info',
+  );
+  if (apache && status.ports.http.answering && wildcardConfInstalled() && (await wildcardActive())) {
+    row('Instant mode', 'ACTIVE — new sites are served the moment they exist', 'ok');
+  } else if (wildcardConfInstalled() && !apache) {
+    row('Instant mode', 'set up; checked again once the stack is running', 'info');
+  } else {
+    // 'info': the scaffold turns it on by itself on this stack, so there is
+    // nothing for the user to do about it.
+    row('Instant mode', 'not set up yet — the first scaffold (or `setup`) does it, no restart asked', 'info');
+  }
+  return { mysqlUp: Boolean(database && status.ports.mysql.answering), installHint };
+}
+
+export async function runDoctor({ cli = 'node index.js', version = null } = {}) {
+  const lines = [];
+  const blockers = [];
+  // Pad the RAW label, then colour — the escapes in a coloured string count
+  // toward padEnd's width and would eat the column alignment.
+  // LABEL_WIDTH must stay >= the longest label ('Defender real-time protection',
+  // 29) or that one row's value column hangs to the right of every other row's,
+  // which is exactly the alignment this glyph table exists to provide.
+  const LABEL_WIDTH = 30;
+  const row = (label, value, status = 'info') =>
+    lines.push(`  ${mark(status)} ${label.padEnd(LABEL_WIDTH)}  ${tint(status, value)}`);
+  const blocked = (label, value, why) => {
+    row(label, value, 'bad');
+    blockers.push(why);
+  };
+
+  lines.push(ENV.restartsItself ? 'AgentPress stack / environment check\n' : 'Laragon / environment check\n');
+
+  // First row, because "am I running the current tool?" changes how you read every
+  // row below it. Information only — never a blocker, and silent about the network
+  // when it could not reach npm, since being offline is not a fault.
+  if (version) {
+    const latest = await latestPublishedVersion();
+    // compareVersionsDesc sorts descending, so < 0 means its first argument is the
+    // newer one. Three outcomes, kept distinct because "(current)" for a build that
+    // is actually AHEAD of npm would be a small lie told to whoever is most likely
+    // to be reading — someone running from a checkout.
+    const delta = latest ? compareVersionsDesc(latest, version) : null;
+    let value = `v${version}`;
+    let status = 'ok';
+    if (delta !== null && delta < 0) {
+      // The pinned form is not decoration: right after a release, npx can
+      // serve @latest from a stale cache — the exact moment people update.
+      value = `v${version} — v${latest} is available. Update with:  npm i -g create-agentpress@latest  (or run it immediately: npx create-agentpress@${latest})`;
+      status = 'warn';
+    } else if (delta !== null && delta > 0) {
+      value = `v${version} (ahead of npm, which has v${latest} — a local checkout or an unpublished build)`;
+      status = 'info';
+    } else if (delta === 0) {
+      value = `v${version} (current)`;
+    }
+    row('create-agentpress', value, status);
+  }
+
+  // Only when something chose it: a machine on the default (Laragon, never
+  // asked) prints exactly what it printed before Phase 3.
+  if (ENV_CHOICE.source !== 'default') {
+    const from = { '--env': '--env on this command', AGENTPRESS_ENV: 'AGENTPRESS_ENV', '"environment" in config.json': 'chosen by setup' }[ENV_CHOICE.source] ?? ENV_CHOICE.source;
+    row('Environment', `${ENV.label}  (${from})`);
+  }
+
+  const state = ENV.restartsItself ? await ownStackRows({ row, blocked, cli }) : await laragonRows({ row, blocked, blockers });
 
   try {
     const php = await resolvePhpExe();
@@ -341,7 +461,8 @@ export async function runDoctor({ cli = 'node index.js', version = null } = {}) 
     // Every other blocker row names a fix; these two printed a raw libuv errno
     // and nothing else, in the row most likely to fire on exactly the machine
     // AGENTPRESS_LARAGON_ROOT exists for.
-    blocked(
+    if (ENV.restartsItself) blocked('PHP', err.message, state.installHint);
+    else blocked(
       'PHP',
       `no PHP found under the resolved Laragon root — check ${join(ENV.root, 'bin', 'php')} exists, or set AGENTPRESS_LARAGON_ROOT to the right folder (${err.message})`,
       'no PHP found under Laragon — set AGENTPRESS_LARAGON_ROOT, or repair the Laragon install',
@@ -364,7 +485,8 @@ export async function runDoctor({ cli = 'node index.js', version = null } = {}) 
   );
 
   const suffix = await inferHostnameSuffix();
-  row('Hostname suffix', `${suffix.suffix}  (${suffix.votes ?? 0}/${suffix.sample ?? 0} existing vhosts agree${suffix.sample === 0 ? ' — fresh install, .test assumed' : ''})`, 'info');
+  if (ENV.restartsItself) row('Hostname suffix', `${suffix.suffix}  (the stack's certificate covers .test names only)`, 'info');
+  else row('Hostname suffix', `${suffix.suffix}  (${suffix.votes ?? 0}/${suffix.sample ?? 0} existing vhosts agree${suffix.sample === 0 ? ' — fresh install, .test assumed' : ''})`, 'info');
 
   const magicCount = await hostsMagicCount();
   row(
@@ -381,7 +503,7 @@ export async function runDoctor({ cli = 'node index.js', version = null } = {}) 
   row('Defender real-time protection', await defenderRealtime(), 'info');
 
   const sites = await existingSiteNames();
-  row('Existing sites in www\\', `${sites.length} folders`, 'info');
+  row(ENV.restartsItself ? `Existing sites in ${ENV.sitesRoot}` : 'Existing sites in www\\', `${sites.length} folders`, 'info');
 
   // Reported only when there is something to do. A clean machine printing
   // "0 sites affected" is noise, and a machine with no AgentPress sites at all
@@ -505,7 +627,8 @@ export async function runDoctor({ cli = 'node index.js', version = null } = {}) 
         );
       }
     } catch (err) {
-      blocked(
+      if (ENV.restartsItself) blocked('MySQL client', err.message, state.installHint);
+      else blocked(
         'MySQL client',
         `no mysql.exe found under the resolved Laragon root — check ${join(ENV.root, 'bin', 'mysql')} exists, or set AGENTPRESS_LARAGON_ROOT to the right folder (${err.message})`,
         'no MySQL client found under Laragon — set AGENTPRESS_LARAGON_ROOT, or repair the Laragon install',
@@ -526,7 +649,7 @@ export async function runDoctor({ cli = 'node index.js', version = null } = {}) 
     // flush with the column above it instead of hanging a glyph-width left.
     lines.push(`    ${dim(`All commands: ${cli} help`)}`);
   } else {
-    lines.push(`  ${mark('bad')} ${bold(red(`Ready to scaffold: NO — fix first: ${blockers.join('; ')}`))}`);
+    lines.push(`  ${mark('bad')} ${bold(red(`Ready to scaffold: NO — fix first: ${[...new Set(blockers)].join('; ')}`))}`);
     lines.push('');
     lines.push(`  ${mark('step')} Fix the items above, then re-run \`${cli} doctor\`.`);
     lines.push(`    ${dim(`All commands: ${cli} help`)}`);

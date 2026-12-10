@@ -28,8 +28,8 @@ async function resolveTarExe() {
   if (cachedTarExe) return cachedTarExe;
   const candidates = [
     'C:\\Windows\\System32\\tar.exe', // built in since Windows 10 1803
-    ENV.bundledTar,
-  ];
+    ENV.bundledTar, // null on our own stack, which ships no Git
+  ].filter(Boolean);
   for (const c of candidates) {
     if (await exists(c)) {
       cachedTarExe = c;
