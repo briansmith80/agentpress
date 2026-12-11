@@ -83,8 +83,14 @@ installs them. Run it after updating the tool.
   folder. Laragon's root has none unless you set one.
 - **The local certificate authority** is made with the `openssl.exe` that ships with Apache.
   It may only sign names under the local suffix (`nameConstraints = critical`, `.test`), so
-  its key, which sits in a file your programs can read, cannot sign for a real domain. The
-  tool does not ask Windows to trust it yet.
+  its key, which sits in a file your programs can read, cannot sign for a real domain.
+  `stack trust` adds it to YOUR account's list of trusted authorities (`certutil -user`, no
+  administrator rights; Windows shows its own Yes/No box first). It checks that limit is in
+  the file before it asks, and afterwards that the authority Windows now holds is this one.
+  Once trusted, any program running as you could read that key and make a `.test` site that
+  your browser believes; no other name. `stack untrust` removes only this stack's authority,
+  and `stack remove` offers to do the same. An AgentPress authority from another stack is
+  named, never removed.
 - **Folders it owns** carry a marker file. A folder without one, or a junction, is never
   written into or deleted by `stack remove`. The sites folder may not sit inside the stack's.
 - **Which server a command reaches:** both environments use port 3306, so each site records
