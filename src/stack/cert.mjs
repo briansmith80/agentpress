@@ -5,11 +5,10 @@
 // is nothing extra to fetch. config.mjs holds the two OpenSSL configs and
 // says why the authority is limited to names under the local suffix.
 //
-// What this module does NOT do is make Windows trust the authority. That
-// step changes the user's certificate store and shows a Windows prompt, so
-// it is its own function elsewhere, run with the user watching (spike S2 in
-// the plan). Until then curl, Node and PHP can be pointed at authority.crt
-// by hand, and a browser shows a warning.
+// Making Windows trust the authority is trust.mjs (`stack trust`): it
+// changes the user's certificate store and Windows asks first. Until then a
+// browser shows a warning, and curl, Node and PHP can be pointed at
+// authority.crt by hand.
 import { createPrivateKey, X509Certificate } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';

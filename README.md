@@ -97,8 +97,11 @@ npx create-agentpress@latest setup    # no Laragon here: offers to install the s
 - **A site stays where it was made.** Each site's `.env` records its environment
   (`SITE_ENV`). A command run on the other one refuses and tells you which `--env=` to
   use: both databases answer on port 3306, so the wrong one could be reached.
-- **https:** the stack signs its certificates with its own local authority, which Windows
-  does not trust yet, so the browser warns. http works without a warning.
+- **https:** the stack signs its certificates with its own local authority. Run
+  `stack trust` once and Windows trusts it for your account (Windows asks first, no
+  administrator prompt); Edge and Chrome then open the sites with no warning. The
+  authority can only vouch for `.test` names. `stack untrust` takes it back, and
+  `stack remove` offers to. Node, PHP and Firefox may keep their own lists.
 - `stack status` shows what is installed and running; `stack update` and `stack remove`
   (add `--data` to delete the databases too) do what they say.
 

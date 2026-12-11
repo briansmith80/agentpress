@@ -2920,7 +2920,7 @@ async function setupOwnStack(state) {
     return;
   }
   console.log(`${green(OK)} Instant mode is ACTIVE. Sites are served from ${ENV.sitesRoot}\\<name>\\public.`);
-  console.log(`  ${dim("(Browsers warn about https until Windows trusts the stack's own authority. Not set up yet.)")}\n`);
+  console.log(`  ${dim("(Browsers warn about https until Windows trusts the stack's own authority:")} ${pink(`${CLI} stack trust`)}${dim(')')}\n`);
   await setupPreferences();
   console.log(
     '\n  Setup is done — you never need to run it again on this machine (unless you\n' +
@@ -2976,7 +2976,8 @@ function printUsage() {
       bold('Without Laragon'),
       cmd('stack install', "Download this tool's own Apache, PHP and MariaDB (about 145 MB)"),
       cmd('stack start | stop', 'Run or stop them. They use the same ports as Laragon: stop that first'),
-      cmd('stack status', 'What is installed and running; stack update and stack remove too'),
+      cmd('stack trust', 'Have Windows trust its https certificate, so browsers do not warn'),
+      cmd('stack status', 'What is installed and running; stack update, untrust and remove too'),
       `  ${dim('On a PC without Laragon, setup offers to install it. With both, setup asks once which to use;')}`,
       `  ${dim('--env=laragon or --env=own on any command overrides that for one run.')}`,
       '',

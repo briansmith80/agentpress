@@ -29,6 +29,7 @@ import { existsSync } from 'node:fs';
 import { describeHolder, stackStatus } from './stack/index.mjs';
 import { databaseDaemons } from './stack/db.mjs';
 import { listenPortsOf } from './stack/proc.mjs';
+import { trustState } from './stack/trust.mjs';
 
 async function exists(p) {
   try {
@@ -346,16 +347,21 @@ async function ownStackRows({ row, blocked, cli }) {
       row(label, 'free', 'info');
     }
   }
-  // No claim about trust: nothing asks Windows to trust our authority yet,
-  // so a browser shows a warning that the certificate is fine for curl and
-  // for Node given the authority file.
-  row(
-    'SSL certificate',
-    existsSync(ENV.sslCert)
-      ? `made by the stack's own authority (${ENV.caCert}); browsers warn until Windows trusts it`
-      : `not made yet — \`${cli} stack start\` makes it`,
-    'info',
-  );
+  // Trust is read from Windows' store, by thumbprint (stack/trust.mjs). A
+  // store that could not be read is said as such, never as "not trusted".
+  if (!existsSync(ENV.sslCert)) {
+    row('SSL certificate', `not made yet — \`${cli} stack start\` makes it`, 'info');
+  } else {
+    const trust = await trustState(ENV.layout);
+    if (!trust.ok) row('SSL certificate', `made by the stack's own authority; whether Windows trusts it is unknown (${trust.reason})`, 'warn');
+    else if (trust.trusted) row('SSL certificate', "made by the stack's own authority, which Windows trusts", 'ok');
+    else row('SSL certificate', `browsers warn on https until Windows trusts the stack's authority — run \`${cli} stack trust\``, 'warn');
+    // 'info': another stack folder on this account has its own authority,
+    // still in use, so another one being trusted is not a fault.
+    if (trust.ok && trust.others.length) {
+      row('  other authority', `Windows also trusts ${trust.others.length === 1 ? 'another AgentPress authority' : `${trust.others.length} other AgentPress authorities`} (another stack folder, or an earlier install); \`${cli} stack trust\` shows how to remove ${trust.others.length === 1 ? 'it' : 'them'}`, 'info');
+    }
+  }
   if (apache && status.ports.http.answering && wildcardConfInstalled() && (await wildcardActive())) {
     row('Instant mode', 'ACTIVE — new sites are served the moment they exist', 'ok');
   } else if (wildcardConfInstalled() && !apache) {

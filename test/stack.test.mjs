@@ -439,7 +439,7 @@ test("our own stack's sites are never inside the folder `stack remove` deletes",
 });
 
 test('stack command: the sub-commands, and sizes read the way a person says them', () => {
-  assert.deepEqual([...STACK_SUBCOMMANDS], ['install', 'update', 'start', 'stop', 'status', 'remove']);
+  assert.deepEqual([...STACK_SUBCOMMANDS], ['install', 'update', 'start', 'stop', 'status', 'trust', 'untrust', 'remove']);
   assert.equal(formatBytes(0), '0 MB');
   assert.equal(formatBytes(1), '1 MB');
   assert.equal(formatBytes(365 * 1024 * 1024), '365 MB');

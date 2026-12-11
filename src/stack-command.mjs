@@ -14,8 +14,9 @@ import { bold, cyan, dim, green, pink, red, yellow, BAD, INFO, OK, STEP, WARN } 
 import { STACK_PINS } from './stack/pins.mjs';
 import { installStack, removeStack, stackLayout, stackStatus, startStack, stopStack } from './stack/index.mjs';
 import { mysqlPortFromEnv } from './stack/layout.mjs';
+import { AUTHORITY_NAME, deleteCommand, trustAuthority, trustState, untrust } from './stack/trust.mjs';
 
-export const STACK_SUBCOMMANDS = Object.freeze(['install', 'update', 'start', 'stop', 'status', 'remove']);
+export const STACK_SUBCOMMANDS = Object.freeze(['install', 'update', 'start', 'stop', 'status', 'trust', 'untrust', 'remove']);
 
 /** One layout for the command, `doctor` and env/own.mjs: the default root, and the database port the rest of the tool uses. Throws on a root or a port that is not usable. */
 export function commandLayout() {
@@ -61,6 +62,8 @@ function usage(cli) {
       row('stack start', 'Start them (refuses when another program has the ports)'),
       row('stack stop', 'Stop them'),
       row('stack status', 'What is installed, what is running, and the disk space used'),
+      row('stack trust', 'Have Windows trust the stack\'s certificate, so browsers open https sites with no warning'),
+      row('stack untrust', 'Take that back for this stack'),
       row('stack remove', 'Delete the programs. Databases are kept unless you add --data'),
     ].join('\n'),
   );
@@ -123,6 +126,7 @@ async function install(layout, { yes }) {
     return; // it was running and nothing had to stop: there is no next step
   }
   console.log(`${cyan(STEP)} Next: ${pink('stack start')}`);
+  if (res.certificateCreated) console.log(`${cyan(STEP)} Then: ${pink('stack trust')}, so browsers open the sites' https with no warning`);
 }
 
 /** An install that replaces a program has to stop the stack. Say that it did, and whether it is back. */
@@ -198,6 +202,117 @@ async function status(layout) {
   }
 }
 
+/**
+ * `stack trust`. Windows shows its own Yes/No box, which only a person can
+ * answer, so with no terminal this refuses rather than leave a box up that
+ * nobody is looking at. --yes does not change that: it cannot click.
+ */
+async function trust(layout) {
+  const state = await trustState(layout);
+  if (!state.ok) {
+    fail(`Could not check.\n  ${state.reason}`);
+    return;
+  }
+  if (!state.thumbprint) {
+    fail(`There is no certificate to trust yet. ${pink('stack install')} makes it.`);
+    return;
+  }
+  if (state.trusted) {
+    console.log(`${green(OK)} Windows already trusts the stack's certificate. Browsers open its https sites with no warning.`);
+    noteOthers(state.others);
+    return;
+  }
+  if (!process.stdin.isTTY) {
+    fail(`Not done: Windows asks with a box that needs a click, so run ${pink('stack trust')} in a terminal you are watching.`);
+    return;
+  }
+  console.log(
+    [
+      bold('This makes browsers trust https on this stack\'s sites.'),
+      `  It adds the stack's certificate authority to ${bold('your')} Windows account's trusted list. No administrator prompt.`,
+      `  ${dim(`It only vouches for .test names: it cannot be used for any real website.`)}`,
+      `  ${dim('Undo any time with')} ${pink('stack untrust')}${dim('.')}`,
+      '',
+      `${cyan(STEP)} Windows shows a box: "${AUTHORITY_NAME} (…)", thumbprint ${state.thumbprint}. Click ${bold('Yes')}.`,
+    ].join('\n'),
+  );
+  console.log('  … waiting for the Windows box…');
+  const res = await trustAuthority(layout);
+  if (!res.ok) {
+    fail(`Not trusted.\n  ${res.reason}\n  Run ${pink('stack trust')} again to get the box back.`);
+    return;
+  }
+  console.log(`${green(OK)} Trusted. Browsers open this stack's https sites with no warning ${dim('(a browser that was already open may need a restart)')}.`);
+  noteOthers(state.others);
+}
+
+/**
+ * AgentPress authorities in the store that are not this stack's. Not assumed
+ * stale: another stack folder on this account has its own, still in use
+ * (Codex review, 2026-12-11). Named with the line to remove one, never
+ * removed by this tool.
+ */
+function noteOthers(others) {
+  if (!others?.length) return;
+  console.log(
+    `${dim(INFO)} Windows also trusts ${others.length === 1 ? 'another AgentPress authority' : `${others.length} other AgentPress authorities`} ${dim('(another stack folder, or an earlier install)')}. If ${others.length === 1 ? 'it is' : 'they are'} not in use:\n` +
+      others.map((c) => `  ${deleteCommand(c.thumbprint)}`).join('\n'),
+  );
+}
+
+/** `stack untrust`: this stack's authority only. */
+async function untrustCommand(layout) {
+  const state = await trustState(layout);
+  if (!state.ok) {
+    fail(`Could not check.\n  ${state.reason}`);
+    return;
+  }
+  if (!state.trusted) {
+    console.log(`${dim(INFO)} Windows does not trust this stack's certificate authority. Nothing to do.`);
+    noteOthers(state.others);
+    return;
+  }
+  if (!process.stdin.isTTY) {
+    fail(`Not done: Windows asks with a box that needs a click. Run ${pink('stack untrust')} in a terminal, or paste:\n  ${deleteCommand(state.thumbprint)}`);
+    return;
+  }
+  console.log(`${cyan(STEP)} Windows shows a box asking to delete "${AUTHORITY_NAME} (…)". Click ${bold('Yes')}.`);
+  console.log('  … waiting for the Windows box…');
+  const res = await untrust([state.thumbprint]);
+  if (!res.ok) {
+    fail(`Not removed.\n  ${res.reason}\n  To do it by hand:  ${deleteCommand(state.thumbprint)}`);
+    return;
+  }
+  console.log(`${green(OK)} Removed. Browsers warn about https on this stack's sites again.`);
+  noteOthers(state.others);
+}
+
+/**
+ * After `remove` has deleted the authority: take it out of Windows' trust,
+ * or say how to. The thumbprint is read BEFORE the removal (once the file is
+ * gone it is only in the store) and the box comes AFTER it: asked first, a
+ * removal then refused (busy, a folder in the way) left a still-installed
+ * stack with its trust gone (Codex review, 2026-12-11). Never blocks the
+ * removal: with its key gone the authority can sign nothing new. A store
+ * that could not be read is said, with the line to paste.
+ */
+async function untrustAfterRemove(before) {
+  if (!before.thumbprint) return;
+  if (!before.ok) {
+    console.log(`${yellow(WARN)} Could not check whether Windows trusts the stack's certificate authority (${before.reason}). If it does:\n  ${deleteCommand(before.thumbprint)}`);
+    return;
+  }
+  if (!before.trusted) return;
+  if (!process.stdin.isTTY) {
+    console.log(`${yellow(WARN)} Windows still trusts the removed stack's certificate authority. To remove that too:\n  ${deleteCommand(before.thumbprint)}`);
+    return;
+  }
+  console.log(`${cyan(STEP)} Windows still trusts the removed stack's certificate authority. A Windows box asks to delete it: click ${bold('Yes')}.`);
+  const res = await untrust([before.thumbprint]);
+  if (res.ok) console.log(`  ${dim(`${STEP} Windows no longer trusts it`)}`);
+  else console.log(`${yellow(WARN)} Windows still trusts it. ${res.reason}\n  To do it by hand:  ${deleteCommand(before.thumbprint)}`);
+}
+
 async function remove(layout, { yes, data }) {
   const s = await stackStatus(layout);
   // A folder in the way is said first, before any question is asked.
@@ -239,11 +354,14 @@ async function remove(layout, { yes, data }) {
       return;
     }
   }
+  // Only when the programs (and with them the authority) are going.
+  const trustBefore = s.exists.programs ? await trustState(layout) : { ok: true, thumbprint: null };
   const res = await removeStack(layout, { data });
   if (!res.ok) {
     fail(`Not fully removed.\n  ${res.reason}`);
     return;
   }
+  await untrustAfterRemove(trustBefore);
   console.log(`${green(OK)} Removed. ${formatBytes(res.freed)} of disk space came back.`);
   if (res.dataKept && res.dataBytes) {
     console.log(`  ${dim(`${STEP} kept the databases (${formatBytes(res.dataBytes)}) in ${layout.dataDir}`)}`);
@@ -297,5 +415,7 @@ export async function stackCommand(sub, { yes = false, data = false, cli = 'agen
   if (sub === 'start') return start(layout);
   if (sub === 'stop') return stop(layout);
   if (sub === 'status') return status(layout);
+  if (sub === 'trust') return trust(layout);
+  if (sub === 'untrust') return untrustCommand(layout);
   return remove(layout, { yes, data });
 }
