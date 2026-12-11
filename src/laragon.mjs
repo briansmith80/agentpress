@@ -126,6 +126,9 @@ export async function preflight() {
     ready: running && apache && webServer === 'apache',
     laragonRunning: running,
     laragonInstalled: ENV.installed(),
+    // Our stack only: running, but its database on another port. Asked only
+    // when "not running", so the usual path pays nothing for it.
+    databaseElsewhere: !running && ENV.databaseElsewhere ? await ENV.databaseElsewhere().catch(() => null) : null,
     apacheUp: apache,
     mysqlUp: mysql,
     webServer,

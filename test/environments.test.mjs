@@ -6,7 +6,7 @@
 // no Laragon, no stack and no PHP, and none of this needs them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, utimes, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -163,4 +163,62 @@ test('updateConfig keeps every other key, and never writes over a file it could 
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('a save made from an old read does not undo a change made since (Codex phase 3 review #6)', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'ap-env-home-'));
+  try {
+    const dir = join(home, '.agentpress');
+    await mkdir(dir, { recursive: true });
+    const file = join(dir, 'config.json');
+    await writeFile(file, JSON.stringify({ licenses: { oxygen: 'OLD' }, premiumPlugins: ['oxygen'] }), 'utf8');
+    // One setup reads, then waits at the licence prompt; meanwhile another
+    // saves an environment; then the first saves its answer.
+    const script = [
+      "const m = await import('./src/config.mjs');",
+      'const seen = await m.loadConfig();',
+      "await m.updateConfig({ environment: 'own', sitesRoot: 'D:\\\\Sites' });",
+      "const saved = await m.updateConfig((now) => { now.licenses = { ...(now.licenses || {}), oxygen: 'NEW' }; delete now.premiumPlugins; return now; });",
+      "console.log(JSON.stringify({ seen: seen.environment ?? null, saved }));",
+    ].join('\n');
+    const r = runNode(['--input-type=module', '-e', script], home);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(JSON.parse(r.stdout).seen, null);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { licenses: { oxygen: 'NEW' }, environment: 'own', sitesRoot: 'D:\\Sites' });
+    // Written through a temporary file that does not stay behind.
+    assert.deepEqual((await readdir(dir)).sort(), ['config.json']);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('two saves at once both land, and nothing is left beside the file', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'ap-env-home-'));
+  try {
+    const dir = join(home, '.agentpress');
+    await mkdir(dir, { recursive: true });
+    const file = join(dir, 'config.json');
+    await writeFile(file, JSON.stringify({ licenses: { oxygen: 'KEY' } }), 'utf8');
+    // A temporary file from a save killed long ago, holding a key.
+    const stale = join(dir, 'config.json.abc123.tmp');
+    await writeFile(stale, '{"licenses":{"oxygen":"OLD"}}', 'utf8');
+    const old = new Date(Date.now() - 2 * 3600000);
+    await utimes(stale, old, old);
+    const script = [
+      "const m = await import('./src/config.mjs');",
+      "await Promise.all([m.updateConfig({ environment: 'own' }), m.updateConfig({ premiumPluginsRepo: 'me/zips' }), m.updateConfig((now) => ({ ...now, sitesRoot: 'D:\\\\Sites' }))]);",
+    ].join('\n');
+    const r = runNode(['--input-type=module', '-e', script], home);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { licenses: { oxygen: 'KEY' }, environment: 'own', premiumPluginsRepo: 'me/zips', sitesRoot: 'D:\\Sites' });
+    assert.deepEqual((await readdir(dir)).sort(), ['config.json']);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('setup saves its licence answer through updateConfig, never a copy read before the prompt', async () => {
+  const engine = await readFile(new URL('../src/engine.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(engine, /saveConfig\(/);
+  assert.match(engine, /const saved = await updateConfig\(\(now\) =>/);
 });

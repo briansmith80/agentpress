@@ -363,7 +363,15 @@ export async function destroySite({ projectDir, onStep, registeredHostname = nul
   if (env.SITE_HOST) {
     if (ENV.restartsItself) onStep?.("taking the site's name off the HTTPS certificate…");
     const uncovered = await ENV.uncoverHostname(env.SITE_HOST);
-    if (!uncovered.ok) onStep?.(`  (the site's name is still on the HTTPS certificate: ${uncovered.reason})`);
+    // changed + not ok: the file no longer names the site, and only the
+    // copy the running Apache holds still does. Said apart, because "still
+    // on the certificate" sent the user to fix a file that was already right
+    // (Codex wording review #6, 2026-12-09).
+    // `names` (what the file names now) decides, not `changed`: an earlier
+    // run may have changed the file already and left only the reload owed.
+    const offFile = !uncovered.ok && Array.isArray(uncovered.names) && !uncovered.names.includes(String(env.SITE_HOST).toLowerCase());
+    if (offFile) onStep?.(`  (the site's name is off the HTTPS certificate file, but the web server did not reload it: ${uncovered.reason})`);
+    else if (!uncovered.ok) onStep?.(`  (the site's name is still on the HTTPS certificate: ${uncovered.reason})`);
   }
 
   onStep?.('removing the project directory…');

@@ -90,6 +90,21 @@ export function ownEnvironment({ sitesRoot }) {
       return ourDatabaseOn(layout.ports.mysql);
     },
 
+    /**
+     * The ports OUR MariaDB listens on, when it runs but not on the port this
+     * command uses; null otherwise. managerRunning() says "not running" in
+     * that case, and the advice was `stack start`, which found both parts up,
+     * said "already running" and left MariaDB where it was: setup then said
+     * the same again, for ever (Codex wording review #3, 2026-12-09).
+     */
+    async databaseElsewhere() {
+      const ours = await databaseDaemons(layout);
+      if (!ours || !ours.length) return null;
+      const ports = await listenPortsOf(ours.map((p) => p.pid));
+      if (!ports || !ports.length || ports.includes(Number(layout.ports.mysql))) return null;
+      return { ports, want: Number(layout.ports.mysql) };
+    },
+
     /** Fire and forget, like Laragon's: the caller polls for the effect. A failure is printed, never thrown into a caller that is not awaiting. */
     reloadVhosts() {
       reloadApache(layout).then(

@@ -99,6 +99,11 @@ export function laragonEnvironment() {
       return processRunning('laragon');
     },
 
+    /** See ownEnvironment(). Laragon's MySQL port is Laragon's business: always null. */
+    async databaseElsewhere() {
+      return null;
+    },
+
     /**
      * False: Laragon's Apache is Laragon's to restart, from its own window.
      * This tool never does it (see "Never spawn a competing Apache"), so

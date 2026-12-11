@@ -36,7 +36,7 @@ import { generatePassword } from './secrets.mjs';
 import { copyTemplates, mergePackageJson } from './templates.mjs';
 import { formatEnvironmentsTable, forgetEnvironment, listEnvironments, recordEnvironment } from './registry.mjs';
 import { applyLicenses, installAgentConnector, installPlugins, installPremiumPlugins, patchOxygenHtmlToPage, premiumPluginAvailability, syncPremiumPluginsFromGitHub, updateAllPlugins } from './plugins.mjs';
-import { loadConfig, saveConfig, updateConfig } from './config.mjs';
+import { loadConfig, updateConfig } from './config.mjs';
 import { AGENT_LABELS, detectAgents } from './agents.mjs';
 import { mintAppPassword, readWiredHostnames, verifyMcpEndpoint, MCP_CONFIGURERS } from './mcp.mjs';
 import { mintAdminLoginUrl } from './admin-login.mjs';
@@ -493,6 +493,14 @@ function ownStackNotReady(state) {
   if (!ENV.restartsItself) return null;
   if (!state.laragonInstalled) {
     return `${red(BAD)} The ${ENV.label} is not installed. Run \`${CLI} stack install\`, then \`${CLI} stack start\`, and try again.`;
+  }
+  if (!state.laragonRunning && state.databaseElsewhere) {
+    const { ports, want } = state.databaseElsewhere;
+    const on = ports.join(', ');
+    return (
+      `${red(BAD)} The ${ENV.label}'s MariaDB is running on port ${on}, and this command uses port ${want}.\n` +
+      `  Either set AGENTPRESS_MYSQL_PORT=${ports[0]} again, or move it: \`${CLI} stack stop\`, then \`${CLI} stack start\` with the port you want.`
+    );
   }
   if (!state.laragonRunning) {
     return (
@@ -2591,11 +2599,12 @@ async function setupPreferences() {
       }
     }
 
+    // `config` is only read for the hint. What is saved is a change applied
+    // to the file as it is at the end (updateConfig).
     const existing = config.licenses?.oxygen || null;
     const hint = existing ? `Enter keeps the saved key (${existing.slice(0, 4)}…)` : 'Enter to skip — you can activate in wp-admin instead';
     const answer = (await rl.question(`\n? Oxygen license key (one key covers all the extensions; ${hint}): `)).trim();
     if (answer) {
-      config.licenses = { ...(config.licenses || {}), oxygen: answer };
       if (!/^[a-f0-9]{32}$/i.test(answer)) {
         console.log(`  ${dim('(saved — note it does not look like the usual 32-character key, double-check if activation fails)')}`);
       }
@@ -2603,11 +2612,14 @@ async function setupPreferences() {
 
     // Per-project selection made this obsolete — a stale machine-wide list
     // would silently filter the scaffold-time picker.
-    delete config.premiumPlugins;
-    await saveConfig(config);
+    const saved = await updateConfig((now) => {
+      if (answer) now.licenses = { ...(now.licenses || {}), oxygen: answer };
+      delete now.premiumPlugins;
+      return now;
+    });
     const availableCount = availability.filter((p) => p.available).length;
     console.log(
-      `${green(OK)} Saved. ${availableCount}/${availability.length} premium plugins available${config.licenses?.oxygen ? ', Oxygen license on file' : ''}.` +
+      `${green(OK)} Saved. ${availableCount}/${availability.length} premium plugins available${saved.licenses?.oxygen ? ', Oxygen license on file' : ''}.` +
         ' You will pick which ones each project gets when you scaffold it.',
     );
   } finally {
